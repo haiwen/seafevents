@@ -349,14 +349,31 @@ class TrafficInfoCounter(object):
                 result = self.edb_session.scalars(stmt).first()
                 if result is not None:
                     size_in_db = result
-                    stmt = update(UserTraffic).where(UserTraffic.timestamp == date,
-                                                     UserTraffic.user == user,
-                                                     UserTraffic.org_id == org_id,
-                                                     UserTraffic.op_type == oper).values(size=size + size_in_db)
-                    self.edb_session.execute(stmt)
+                    self.edb_session.execute(text('''
+                        UPDATE "USERTRAFFIC"
+                        SET "size" = :traffic_size
+                        WHERE "TIMESTAMP" = :timestamp
+                          AND "user" = :traffic_user
+                          AND "ORG_ID" = :org_id
+                          AND "OP_TYPE" = :op_type
+                    '''), {
+                        'traffic_size': size + size_in_db,
+                        'timestamp': date,
+                        'traffic_user': user,
+                        'org_id': org_id,
+                        'op_type': oper,
+                    })
                 else:
-                    new_record = UserTraffic(user, date, oper, size, org_id)
-                    self.edb_session.add(new_record)
+                    self.edb_session.execute(text('''
+                        INSERT INTO "USERTRAFFIC" ("user", "ORG_ID", "TIMESTAMP", "OP_TYPE", "size")
+                        VALUES (:traffic_user, :org_id, :timestamp, :op_type, :traffic_size)
+                    '''), {
+                        'traffic_user': user,
+                        'org_id': org_id,
+                        'timestamp': date,
+                        'op_type': oper,
+                        'traffic_size': size,
+                    })
 
                 # commit every 100 items.
                 if trans_count >= 100:
@@ -395,13 +412,28 @@ class TrafficInfoCounter(object):
 
                 if result is not None:
                     size_in_db = result
-                    stmt = update(SysTraffic).where(SysTraffic.timestamp == date,
-                                                     SysTraffic.org_id == org_id,
-                                                     SysTraffic.op_type == oper).values(size=size + size_in_db)
-                    self.edb_session.execute(stmt)
+                    self.edb_session.execute(text('''
+                        UPDATE "SYSTRAFFIC"
+                        SET "size" = :traffic_size
+                        WHERE "TIMESTAMP" = :timestamp
+                          AND "ORG_ID" = :org_id
+                          AND "OP_TYPE" = :op_type
+                    '''), {
+                        'traffic_size': size + size_in_db,
+                        'timestamp': date,
+                        'org_id': org_id,
+                        'op_type': oper,
+                    })
                 else:
-                    new_record = SysTraffic(date, oper, size, org_id)
-                    self.edb_session.add(new_record)
+                    self.edb_session.execute(text('''
+                        INSERT INTO "SYSTRAFFIC" ("ORG_ID", "TIMESTAMP", "OP_TYPE", "size")
+                        VALUES (:org_id, :timestamp, :op_type, :traffic_size)
+                    '''), {
+                        'org_id': org_id,
+                        'timestamp': date,
+                        'op_type': oper,
+                        'traffic_size': size,
+                    })
 
             except Exception as e:
                 logging.warning('Failed to update traffic info: %s.', e)
@@ -505,7 +537,7 @@ class MonthlyTrafficCounter(object):
                 self.edb_session.close()
 
         except Exception as e:
-            logging.warning('Failed to update monthly traffic info: %s.', e)
+            logging.exception('Failed to update monthly traffic info: %s.', e)
             self.edb_session.close()
 
     def update_monthly_user_traffic_record(self, user, org_id, timestamp, size_dict):
@@ -514,14 +546,26 @@ class MonthlyTrafficCounter(object):
                                    MonthlyUserTraffic.user == user,
                                    MonthlyUserTraffic.org_id == org_id).limit(1)
         if self.edb_session.scalars(stmt).first():
-            stmt = update(MonthlyUserTraffic).where(
-                                   MonthlyUserTraffic.timestamp == timestamp,
-                                   MonthlyUserTraffic.user == user,
-                                   MonthlyUserTraffic.org_id == org_id).values(size_dict)
-            self.edb_session.execute(stmt)
+            self.edb_session.execute(text('''
+                UPDATE "MONTHLYUSERTRAFFIC"
+                SET "WEB_FILE_UPLOAD" = :web_file_upload,
+                    "WEB_FILE_DOWNLOAD" = :web_file_download,
+                    "SYNC_FILE_UPLOAD" = :sync_file_upload,
+                    "SYNC_FILE_DOWNLOAD" = :sync_file_download,
+                    "LINK_FILE_UPLOAD" = :link_file_upload,
+                    "LINK_FILE_DOWNLOAD" = :link_file_download
+                WHERE "TIMESTAMP" = :timestamp
+                  AND "user" = :traffic_user
+                  AND "ORG_ID" = :org_id
+            '''), dict(size_dict, timestamp=timestamp, traffic_user=user, org_id=org_id))
         else:
-            new_record = MonthlyUserTraffic(user, org_id, timestamp, size_dict)
-            self.edb_session.add(new_record)
+            self.edb_session.execute(text('''
+                INSERT INTO "MONTHLYUSERTRAFFIC"
+                    ("user", "ORG_ID", "TIMESTAMP", "WEB_FILE_UPLOAD", "WEB_FILE_DOWNLOAD",
+                     "SYNC_FILE_UPLOAD", "SYNC_FILE_DOWNLOAD", "LINK_FILE_UPLOAD", "LINK_FILE_DOWNLOAD")
+                VALUES (:traffic_user, :org_id, :timestamp, :web_file_upload, :web_file_download,
+                        :sync_file_upload, :sync_file_download, :link_file_upload, :link_file_download)
+            '''), dict(size_dict, traffic_user=user, org_id=org_id, timestamp=timestamp))
         self.user_item_count += 1
 
     def update_monthly_org_traffic_record(self, org_id, timestamp, size_dict):
@@ -529,13 +573,25 @@ class MonthlyTrafficCounter(object):
                                    MonthlySysTraffic.timestamp == timestamp,
                                    MonthlySysTraffic.org_id == org_id).limit(1)
         if self.edb_session.scalars(stmt).first():
-            stmt = update(MonthlySysTraffic).where(
-                                   MonthlySysTraffic.timestamp == timestamp,
-                                   MonthlySysTraffic.org_id == org_id).values(size_dict)
-            self.edb_session.execute(stmt)
+            self.edb_session.execute(text('''
+                UPDATE "MONTHLYSYSTRAFFIC"
+                SET "WEB_FILE_UPLOAD" = :web_file_upload,
+                    "WEB_FILE_DOWNLOAD" = :web_file_download,
+                    "SYNC_FILE_UPLOAD" = :sync_file_upload,
+                    "SYNC_FILE_DOWNLOAD" = :sync_file_download,
+                    "LINK_FILE_UPLOAD" = :link_file_upload,
+                    "LINK_FILE_DOWNLOAD" = :link_file_download
+                WHERE "TIMESTAMP" = :timestamp
+                  AND "ORG_ID" = :org_id
+            '''), dict(size_dict, timestamp=timestamp, org_id=org_id))
         else:
-            new_record = MonthlySysTraffic(timestamp, org_id, size_dict)
-            self.edb_session.add(new_record)
+            self.edb_session.execute(text('''
+                INSERT INTO "MONTHLYSYSTRAFFIC"
+                    ("ORG_ID", "TIMESTAMP", "WEB_FILE_UPLOAD", "WEB_FILE_DOWNLOAD",
+                     "SYNC_FILE_UPLOAD", "SYNC_FILE_DOWNLOAD", "LINK_FILE_UPLOAD", "LINK_FILE_DOWNLOAD")
+                VALUES (:org_id, :timestamp, :web_file_upload, :web_file_download,
+                        :sync_file_upload, :sync_file_download, :link_file_upload, :link_file_download)
+            '''), dict(size_dict, org_id=org_id, timestamp=timestamp))
         self.sys_item_count += 1
 
 class UserActivityCounter(object):
@@ -571,17 +627,26 @@ class UserActivityCounter(object):
         if l <= 0:
             return
 
-        cmd = "REPLACE INTO UserActivityStat (name_time_md5, username, timestamp, org_id) values"
-        cmd_extend = ''.join([' (:key' + str(i) +', :name'+ str(i) +', :time'+ str(i) + ', :org' + str(i) + '),'\
-                     for i in range(l)])[:-1]
-        cmd += cmd_extend
-        data = {}
         for key in keys:
             pop_data = login_records.pop(key)
-            i = str(keys.index(key))
-            data['key'+i] = key
-            data['name'+i] = pop_data[0]
-            data['time'+i] = pop_data[1]
-            data['org'+i] = pop_data[2]
-
-        self.edb_session.execute(text(cmd), data)
+            username, timestamp, org_id = pop_data
+            result = self.edb_session.execute(text('''
+                UPDATE "USERACTIVITYSTAT"
+                SET "USERNAME" = :username, "TIMESTAMP" = :timestamp, "ORG_ID" = :org_id
+                WHERE "NAME_TIME_MD5" = :name_time_md5
+            '''), {
+                'name_time_md5': key,
+                'username': username,
+                'timestamp': timestamp,
+                'org_id': org_id,
+            })
+            if result.rowcount == 0:
+                self.edb_session.execute(text('''
+                    INSERT INTO "USERACTIVITYSTAT" ("NAME_TIME_MD5", "USERNAME", "TIMESTAMP", "ORG_ID")
+                    VALUES (:name_time_md5, :username, :timestamp, :org_id)
+                '''), {
+                    'name_time_md5': key,
+                    'username': username,
+                    'timestamp': timestamp,
+                    'org_id': org_id,
+                })
