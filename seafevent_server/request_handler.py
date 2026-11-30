@@ -32,8 +32,8 @@ def check_auth_token(req):
     private_key = SEAHUB_SECRET_KEY
     try:
         jwt.decode(token, private_key, algorithms=['HS256'])
-    except (jwt.ExpiredSignatureError, jwt.InvalidSignatureError) as e:
-        return False, e
+    except jwt.InvalidTokenError:
+        return False, 'Token invalid.'
 
     return True, None
 
@@ -153,7 +153,7 @@ def query_import_status():
 
 @app.route('/search', methods=['POST'])
 def search():
-    is_valid = check_auth_token(request)
+    is_valid, _ = check_auth_token(request)
     if not is_valid:
         return {'error_msg': 'Permission denied'}, 403
 
@@ -214,7 +214,7 @@ def add_init_face_recognition_task():
 
 @app.route('/recognize-faces', methods=['POST'])
 def recognize_faces():
-    is_valid = check_auth_token(request)
+    is_valid, _ = check_auth_token(request)
     if not is_valid:
         return {'error_msg': 'Permission denied'}, 403
 
@@ -243,7 +243,7 @@ def recognize_faces():
 
 @app.route('/extract-file-details', methods=['POST'])
 def extract_file_details():
-    is_valid = check_auth_token(request)
+    is_valid, _ = check_auth_token(request)
     if not is_valid:
         return {'error_msg': 'Permission denied'}, 403
 
@@ -269,7 +269,7 @@ def extract_file_details():
 
 @app.route('/wiki-search', methods=['POST'])
 def search_wiki():
-    is_valid = check_auth_token(request)
+    is_valid, _ = check_auth_token(request)
     if not is_valid:
         return {'error_msg': 'Permission denied'}, 403
 
@@ -302,7 +302,7 @@ def search_wiki():
 
 @app.route('/add-convert-wiki-task', methods=['GET'])
 def add_convert_wiki_task():
-    is_valid = check_auth_token(request)
+    is_valid, _ = check_auth_token(request)
     if not is_valid:
         return {'error_msg': 'Permission denied'}, 403
 
@@ -423,7 +423,7 @@ def get_metrics():
 
 @app.route('/import-confluence-to-wiki', methods=['POST'])
 def import_confluence_to_wiki():
-    is_valid = check_auth_token(request)
+    is_valid, _ = check_auth_token(request)
     if not is_valid:
         return {'error_msg': 'Permission denied'}, 403
 
@@ -459,7 +459,7 @@ def import_confluence_to_wiki():
 
 @app.route('/import-wiki-page', methods=['POST'])
 def import_wiki_page():
-    is_valid = check_auth_token(request)
+    is_valid, _ = check_auth_token(request)
     if not is_valid:
         return {'error_msg': 'Permission denied'}, 403
 
