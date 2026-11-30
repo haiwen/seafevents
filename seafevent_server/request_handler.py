@@ -158,7 +158,7 @@ def query_import_status():
 
 @app.route('/search', methods=['POST'])
 def search():
-    is_valid, error = check_auth_token(request)
+    is_valid, _ = check_auth_token(request)
     if not is_valid:
         return {'error_msg': 'Permission denied'}, 403
 
@@ -265,7 +265,7 @@ def delete_summary_vector_index():
 # Face recognition is no longer available.
 # @app.route('/recognize-faces', methods=['POST'])
 def recognize_faces():
-    is_valid, error = check_auth_token(request)
+    is_valid, _ = check_auth_token(request)
     if not is_valid:
         return {'error_msg': 'Permission denied'}, 403
 
@@ -294,7 +294,7 @@ def recognize_faces():
 
 @app.route('/extract-file-details', methods=['POST'])
 def extract_file_details():
-    is_valid, error = check_auth_token(request)
+    is_valid, _ = check_auth_token(request)
     if not is_valid:
         return {'error_msg': 'Permission denied'}, 403
 
@@ -317,9 +317,10 @@ def extract_file_details():
 
     return {'details': details}, 200
 
+
 @app.route('/search-wikis', methods=['POST'])
 def search_wikis():
-    is_valid, error = check_auth_token(request)
+    is_valid, _ = check_auth_token(request)
     if not is_valid:
         return {'error_msg': 'Permission denied'}, 403
 
@@ -359,7 +360,7 @@ def search_wikis():
 
 @app.route('/add-convert-wiki-task', methods=['GET'])
 def add_convert_wiki_task():
-    is_valid, error = check_auth_token(request)
+    is_valid, _ = check_auth_token(request)
     if not is_valid:
         return {'error_msg': 'Permission denied'}, 403
 
@@ -477,7 +478,7 @@ def get_metrics():
 
 @app.route('/import-confluence-to-wiki', methods=['POST'])
 def import_confluence_to_wiki():
-    is_valid, error = check_auth_token(request)
+    is_valid, _ = check_auth_token(request)
     if not is_valid:
         return {'error_msg': 'Permission denied'}, 403
 
@@ -513,7 +514,7 @@ def import_confluence_to_wiki():
 
 @app.route('/import-wiki-page', methods=['POST'])
 def import_wiki_page():
-    is_valid, error = check_auth_token(request)
+    is_valid, _ = check_auth_token(request)
     if not is_valid:
         return {'error_msg': 'Permission denied'}, 403
 
