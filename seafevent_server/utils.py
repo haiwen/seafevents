@@ -30,6 +30,7 @@ from seafevents.utils.migration_repo import migrate_repo, remove_repo_objs
 from seaserv import get_org_id_by_repo_id, seafile_api, get_commit
 from seafobj import CommitDiffer, commit_mgr, fs_mgr
 from seafobj.exceptions import GetObjectError
+from seafobj.objstore_factory import objstore_factory
 from seafevents.wiki.utils import gen_file_upload_url
 
 logger = logging.getLogger('seafevents')
@@ -742,6 +743,21 @@ def send_archive_notification(seahub_db_session_class, seafile_db_session_class,
 
 
 def do_archive(seahub_db_session_class, seafile_db_session_class, repo_id, orig_storage_id, dest_storage_id, op_type, task_id, username):
+    # A delayed request can reach the queue after a prior job has finished.
+    # Check the source before changing any state or entering the rollback path.
+    repo = seafile_api.get_repo(repo_id)
+    if not repo:
+        raise ValueError('Library no longer exists.')
+    current_storage_id = repo.storage_id or next(
+        (backend['storage_id'] for backend in objstore_factory.seafile_cfg.multi_backend_cfg
+         if backend.get('is_default')), None)
+    if current_storage_id != orig_storage_id:
+        raise ValueError('Library storage changed before the archive task started.')
+
+    # Recheck after queueing, before any state changes or rollback can occur.
+    if op_type == 'archive' and repo.status != REPO_STATUS_NORMAL:
+        raise ValueError('Only writable libraries can be archived.')
+
     # Determine rollback status (what to restore if failed)
     # archive: was NULL -> if failed, restore to NULL
     # unarchive: was 'archived' -> if failed, restore to 'archived'
