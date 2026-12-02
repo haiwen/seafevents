@@ -8,7 +8,7 @@ from seafevents.app.config import SEAHUB_SECRET_KEY
 from seafevents.seafevent_server.task_manager import task_manager
 from seafevents.seafevent_server.export_task_manager import event_export_task_manager
 from seafevents.seafevent_server.import_task_manager import event_import_task_manager
-from seafevents.seafevent_server.repo_archive_task_manager import repo_archive_task_manager
+from seafevents.seafevent_server.repo_archive_task_manager import RepoArchiveTaskConflict, repo_archive_task_manager
 from seafevents.seasearch.index_task.index_task_manager import index_task_manager
 from seafevents.repo_metadata.metadata_server_api import MetadataServerAPI
 from seafevents.repo_metadata.utils import add_file_details
@@ -583,6 +583,8 @@ def add_repo_archive_task():
         
     try:
         task_id = repo_archive_task_manager.add_repo_archive_task(repo_id, orig_storage_id, dest_storage_id, op_type, username)
+    except RepoArchiveTaskConflict:
+        return {'error_msg': 'Library is being processed, please try again later.'}, 409
     except Exception as e:
         logger.error(e)
         return make_response(('Internal Server Error', 500))
