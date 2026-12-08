@@ -553,12 +553,28 @@ def normalize_path(path):
 
 
 def create_fileuuidmap_by_uuid(db_session_class, values):
+    if not values:
+        return
+    sql = text("""
+        INSERT INTO tags_fileuuidmap (
+            uuid, repo_id, repo_id_parent_path_md5, parent_path, filename, is_dir
+        ) VALUES (
+            :uuid, :repo_id, :repo_id_parent_path_md5, :parent_path, :filename, :is_dir
+        )
+    """)
+    params = [
+        {
+            'uuid': uuid_val,
+            'repo_id': repo_id,
+            'repo_id_parent_path_md5': repo_id_parent_path_md5,
+            'parent_path': parent_path,
+            'filename': filename,
+            'is_dir': is_dir,
+        }
+        for uuid_val, repo_id, repo_id_parent_path_md5, parent_path, filename, is_dir in values
+    ]
     with db_session_class() as session:
-        sql = """INSERT INTO tags_fileuuidmap (uuid, repo_id, repo_id_parent_path_md5, parent_path, filename, is_dir)
-                                     VALUES %s""" % ', '.join(
-            ["('%s', '%s', '%s', '%s', '%s', %s)" % value for value in values])
-
-        session.execute(text(sql))
+        session.execute(sql, params)
         session.commit()
 
 
