@@ -11,3 +11,4 @@ linkify-it-py==2.0.3
 scikit-learn==1.7.*
 waitress==3.0.*
 python-memcached==1.62
+pytz
