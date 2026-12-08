@@ -464,7 +464,7 @@ def query_metadata_rows(repo_id, metadata_server_api, sql):
 
 
 def gen_view_data_sql(table, columns, view, start, limit, params):
-    """ generate view data sql """
+    """Generate SQL and its query parameters for a view."""
     return view_data_2_sql(table, columns, view, start, limit, params)
 
 
