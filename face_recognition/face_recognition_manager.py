@@ -261,7 +261,6 @@ class FaceRecognitionManager(object):
             session.commit()
 
     def save_face_cluster_message_to_user_notification(self, repo_id, username):
-        values = []
         repo = seafile_api.get_repo(repo_id)
         repo_name = repo.repo_name
         detail = {
@@ -272,14 +271,17 @@ class FaceRecognitionManager(object):
         }
         msg_type = 'face_cluster'
         local_datetime_str = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-        detail = json.dumps(detail).replace('\\', '\\\\')
+        detail = json.dumps(detail)
 
-        values.append((username, msg_type, detail, local_datetime_str, 0))
         with self._db_session_class() as session:
             sql = """INSERT INTO notifications_usernotification (to_user, msg_type, detail, timestamp, seen)
-                                             VALUES %s""" % ', '.join(
-                ["('%s', '%s', '%s', '%s', %s)" % value for value in values])
-            session.execute(text(sql))
+                     VALUES (:to_user, :msg_type, :detail, :timestamp, 0)"""
+            session.execute(text(sql), {
+                'to_user': username,
+                'msg_type': msg_type,
+                'detail': detail,
+                'timestamp': local_datetime_str,
+            })
             session.commit()
 
     def update_people_cover_photo(self, repo_id, people_id, path, download_token):

@@ -1,7 +1,7 @@
 import base64
 import os
 import json
-import posixpath
+import tempfile
 
 from seaserv import seafile_api
 
@@ -116,14 +116,15 @@ def get_min_cluster_size(faces_num):
 
 
 def save_face(repo_id, image, filename, replace=False):
-    tmp_content_path = posixpath.join(FACES_TMP_DIR, filename)
-    with open(tmp_content_path, 'wb') as f:
-        f.write(image)
+    if not filename or filename in ('.', '..') or any(char in filename for char in ('/', '\\', '\x00')):
+        raise ValueError('Invalid face filename')
 
-    if replace:
-        seafile_api.del_file(repo_id, FACES_SAVE_PATH, json.dumps([filename]), 'system')
-    seafile_api.post_file(repo_id, tmp_content_path, FACES_SAVE_PATH, filename, 'system')
-    os.remove(tmp_content_path)
+    with tempfile.NamedTemporaryFile(dir=FACES_TMP_DIR) as f:
+        f.write(image)
+        f.flush()
+        if replace:
+            seafile_api.del_file(repo_id, FACES_SAVE_PATH, json.dumps([filename]), 'system')
+        seafile_api.post_file(repo_id, f.name, FACES_SAVE_PATH, filename, 'system')
 
 
 def recognize_faces_by_obj_ids(repo_id, obj_ids):
