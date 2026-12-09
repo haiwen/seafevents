@@ -1,4 +1,6 @@
 import logging
+from functools import lru_cache
+
 from seaserv import seafile_api
 from sqlalchemy import text
 
@@ -7,9 +9,14 @@ from seafevents.db import init_db_session_class
 logger = logging.getLogger('seafevents')
 
 
+@lru_cache(maxsize=1)
+def _get_session_factory():
+    return init_db_session_class(db='seafile')
+
+
 class SeafileDB(object):
     def __init__(self):
-        self.session = init_db_session_class(db='seafile')()
+        self.session = _get_session_factory()()
 
     def __enter__(self):
         return self
@@ -80,6 +87,20 @@ class SeafileDB(object):
     def reset_download_rate_limit(self):
         self.session.execute(text("TRUNCATE TABLE UserDownloadRateLimit"))
         self.session.execute(text("TRUNCATE TABLE OrgDownloadRateLimit"))
+
+    def get_users_with_invisible_folder_permissions(self, repo_id):
+        stmt = text("""
+            SELECT DISTINCT `user` FROM FolderUserPerm
+            WHERE repo_id = :repo_id AND permission = 'invisible'
+        """)
+        return {user.lower() for user in self.session.scalars(stmt, {'repo_id': repo_id}) if user}
+
+    def get_groups_with_invisible_folder_permissions(self, repo_id):
+        stmt = text("""
+            SELECT DISTINCT group_id FROM FolderGroupPerm
+            WHERE repo_id = :repo_id AND permission = 'invisible'
+        """)
+        return set(self.session.scalars(stmt, {'repo_id': repo_id}))
         
     def get_repo_owner(self, repo_id):
         sql = "SELECT owner_id FROM RepoOwner WHERE repo_id = :repo_id"
