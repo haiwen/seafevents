@@ -13,6 +13,7 @@ import posixpath
 import random
 import hashlib
 import requests
+import tempfile
 
 from sqlalchemy import desc, select, text
 
@@ -33,7 +34,6 @@ from seafevents.wiki.utils import gen_file_upload_url
 
 logger = logging.getLogger('seafevents')
 
-WIKI_FILE_TMP_DIR = '/tmp'
 SYS_DIR_PATHS = ['images']
 
 
@@ -449,9 +449,6 @@ def save_wiki_config(repo_id, username, wiki_config):
     dir_id = seafile_api.get_dir_id_by_path(repo_id, WIKI_CONFIG_PATH)
     if not dir_id:
         seafile_api.mkdir_with_parents(repo_id, '/', WIKI_CONFIG_PATH, username)
-    tmp_content_path = posixpath.join(WIKI_FILE_TMP_DIR, WIKI_CONFIG_FILE_NAME)
-    with open(tmp_content_path, 'wb') as f:
-        f.write(wiki_config.encode())
 
     obj_id = json.dumps({'parent_dir': WIKI_CONFIG_PATH})
 
@@ -475,7 +472,6 @@ def save_wiki_config(repo_id, username, wiki_config):
     resp = requests.post(upload_link, files=files, data=data)
     if not resp.ok:
         raise Exception(resp.text)
-    os.remove(tmp_content_path)
 
 
 def get_file_content_by_obj_id(repo_id, obj_id):
@@ -502,12 +498,12 @@ def create_new_wiki_doc_by_old_wiki_path(page_name, file_parent_dir, new_repo_id
     if old_wiki_path_is_dir:
         seafile_api.post_empty_file(new_repo_id, parent_dir, sdoc_filename, modifier)
     else:
-        tmp_content_path = posixpath.join(WIKI_FILE_TMP_DIR, sdoc_filename)
-        with open(tmp_content_path, 'wb') as f:
-            f.write(file_content.encode())
+        with tempfile.TemporaryDirectory(prefix='wiki-convert-') as tmp_dir:
+            tmp_content_path = os.path.join(tmp_dir, 'content.sdoc')
+            with open(tmp_content_path, 'wb') as f:
+                f.write(file_content.encode())
 
-        seafile_api.post_file(new_repo_id, tmp_content_path, parent_dir, sdoc_filename, modifier)
-        os.remove(tmp_content_path)
+            seafile_api.post_file(new_repo_id, tmp_content_path, parent_dir, sdoc_filename, modifier)
 
     values = []
     file_is_dir = 0
