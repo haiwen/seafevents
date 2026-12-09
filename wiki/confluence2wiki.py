@@ -23,26 +23,23 @@ logger = logging.getLogger('seafevents')
 
 
 def import_confluence_to_wiki_main(session, repo_id, space_key, file_path, username, seafile_server_url):
-    try:
-        # extract html zip
-        extract_dir = '/tmp/wiki'
-        if not os.path.exists(extract_dir):
-            os.mkdir(extract_dir)
-        space_dir, zip_file_path = extract_html_zip(file_path, extract_dir, space_key)
-        file_token = upload_zip_file(repo_id, zip_file_path, username)
-    except Exception as e:
-        raise e
+    file_path = Path(file_path)
+    work_dir = file_path.parent
+    if (not file_path.is_absolute() or not work_dir.name.startswith('wiki-import-')
+            or work_dir.is_symlink() or work_dir.resolve().parent != Path('/tmp').resolve()
+            or file_path.is_symlink() or not file_path.is_file()):
+        raise ValueError('Invalid Confluence import workspace')
 
     try:
-        filename = os.path.basename(file_path)
-        result = json.loads(convert_confluence_to_wiki(filename, file_token, username, seafile_server_url))
+        extract_dir = work_dir / 'extracted'
+        extract_dir.mkdir()
+        space_dir, zip_file_path = extract_html_zip(file_path, extract_dir, space_key)
+        file_token = upload_zip_file(repo_id, zip_file_path, username)
+        result = json.loads(convert_confluence_to_wiki(file_path.name, file_token, username, seafile_server_url))
         if result.get('error_msg'):
             return False
         cf_id_to_cf_title_map = result.get('cf_id_to_cf_title_map')
-    except Exception as e:
-        raise e
-    
-    try:
+
         sdoc_output_dir = download_sdoc_files(repo_id, space_dir, username)
         if sdoc_output_dir:
             sdoc_files = list(Path(sdoc_output_dir).glob('*.sdoc'))
@@ -52,9 +49,8 @@ def import_confluence_to_wiki_main(session, repo_id, space_key, file_path, usern
                                 json.dumps(['tmp']), username)
             # clean repo trash
             seafile_api.clean_up_repo_history(repo_id, 0)
-    except Exception as e:
-        raise e
-    
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
 
 
 def upload_zip_file(repo_id, zip_file_path, username):
@@ -83,40 +79,33 @@ def upload_zip_file(repo_id, zip_file_path, username):
                                   output_path='/tmp/sdoc_archive.zip')
 
 def extract_html_zip(zip_file_path, extract_dir, space_key):
-    space_dir = os.path.normpath(os.path.join(extract_dir, space_key))
+    if (not isinstance(space_key, str) or not space_key.strip() or space_key in ('.', '..')
+            or any(c in space_key for c in '/\\\x00')):
+        raise ValueError('Invalid Confluence space key')
+
+    extract_dir = Path(extract_dir).resolve()
     zip_file_name = os.path.basename(zip_file_path)
-    try:
-        with ZipFile(zip_file_path, 'r') as zip_ref:
-            all_entries = zip_ref.infolist()
-            zip_ref.extractall(extract_dir)
-            if all_entries:
-                first_entry = all_entries[1].filename
-                top_dir = first_entry.split('/')[0] if '/' in first_entry else None
-                if top_dir and top_dir != space_key:
-                    old_path = os.path.normpath(os.path.join(extract_dir, top_dir))
-                    if not old_path.startswith(extract_dir):
-                        raise ValueError("Extraction path is outside the allowed directory")
-                    if os.path.exists(space_dir):
-                        shutil.rmtree(space_dir)
-                    if os.path.exists(old_path):
-                        os.rename(old_path, space_dir)
-    except Exception as e:
-        logger.error(f"extract {zip_file_path} error: {e}")
-        return False
-    
-    try:
-        zip_file_path = os.path.normpath(os.path.join(space_dir, zip_file_name))
-        if not zip_file_path.startswith(os.path.abspath(space_dir)):
-            raise ValueError("File path is outside the allowed directory")
-        with ZipFile(zip_file_path, 'w') as zip_ref:
-            for root, _, files in os.walk(space_dir):
-                for file in files:
-                    if file.endswith(".html"):
-                        file_path = os.path.join(root, file)
-                        zip_ref.write(file_path, os.path.relpath(file_path, space_dir))
-    except Exception as e:
-        logger.error(e)
-        raise Exception(e)
+    with ZipFile(zip_file_path, 'r') as zip_ref:
+        all_entries = zip_ref.infolist()
+        if not all_entries:
+            raise ValueError('Empty Confluence export')
+        # Keep the existing export layout detection; the archive folder may differ from the key.
+        entry = all_entries[1 if len(all_entries) > 1 else 0].filename
+        top_dir, separator, _ = entry.partition('/')
+        space_dir = (extract_dir / (top_dir if separator else space_key)).resolve()
+        if space_dir.parent != extract_dir:
+            raise ValueError('Confluence space directory is outside the extraction directory')
+        zip_ref.extractall(extract_dir)
+
+    if not space_dir.is_dir():
+        raise ValueError('Confluence space directory not found')
+    zip_file_path = space_dir / zip_file_name
+    with ZipFile(zip_file_path, 'w') as zip_ref:
+        for root, _, files in os.walk(space_dir):
+            for file in files:
+                if file.endswith('.html'):
+                    file_path = os.path.join(root, file)
+                    zip_ref.write(file_path, os.path.relpath(file_path, space_dir))
     return space_dir, zip_file_path
 
 
@@ -211,8 +200,6 @@ def process_zip_file(session, wiki_id, space_dir, sdoc_files, cf_id_to_cf_title_
             upload_cf_images(wiki_id, image_dir, username, exist_dir)
         if exist_attachment_dir:
             upload_attachment(cf_page_id_to_sf_obj_id_map, attachment_dir, wiki_id, username, exist_dir)
-        if os.path.exists(space_dir):
-            shutil.rmtree(space_dir)
     except Exception as e:
         logger.error(e)
 
