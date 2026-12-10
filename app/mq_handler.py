@@ -10,6 +10,7 @@ import seafevents.events_publisher.handlers as publisher_handlers
 import seafevents.statistics.handlers as stats_handlers
 from seafevents.db import init_db_session_class
 from seafevents.app.event_redis import RedisClient
+from seafevents.events import repo_update_trace
 import seafevents.repo_metadata.handlers as metadata_handler
 
 logger = logging.getLogger(__name__)
@@ -39,11 +40,12 @@ class MessageHandler(object):
     def handle_message(self, config, session, redis_connection, channel, msg):
         try:
             content = json.loads(msg.get('content'))
-        except:
-            logger.warning("invalid message format: %s", msg)
+        except (TypeError, ValueError):
+            logger.warning('invalid message format: channel=%s', channel)
             return
 
-        if not content.get('msg_type'):
+        if not isinstance(content, dict) or not isinstance(content.get('msg_type'), str):
+            logger.warning('invalid message type: channel=%s', channel)
             return
 
         msg_type = channel + ':' + content.get('msg_type')
@@ -51,14 +53,34 @@ class MessageHandler(object):
             return
 
         funcs = self._handlers.get(msg_type)
+        trace = None
+        if msg_type == 'seaf_server.event:repo-update':
+            trace = repo_update_trace.RepoUpdateTrace(channel, content)
+            trace.received(msg.get('ctime'))
+        failed_handlers = 0
         for func in funcs:
             try:
+                if trace and func is events_handlers.RepoUpdateEventHandler:
+                    func(config, session, msg, trace=trace)
+                    trace.info('repo-handler-done', trash_committed=trace.trash_committed)
+                    continue
+                if trace:
+                    trace.info('handler-start', handler=func.__name__)
                 if func.__name__ == 'RepoUpdatePublishHandler' or func.__name__ == 'RepoMetadataUpdateHandler':
                     func(config, redis_connection, msg)
                 else:
                     func(config, session, msg)
             except Exception as e:
-                logger.exception("error when handle msg: %s", e)
+                failed_handlers += 1
+                if trace:
+                    logger.exception('error when handle msg: channel=%s repo_id=%r commit_id=%r '
+                                     'handler=%s stage=%s trash_committed=%d',
+                                     channel, trace.repo_id, trace.commit_id, func.__name__,
+                                     trace.stage, trace.trash_committed)
+                else:
+                    logger.exception('error when handle msg: %s', e)
+        if trace:
+            trace.info('dispatch-done', failed_handlers=failed_handlers, trash_committed=trace.trash_committed)
 
     def get_channels(self):
         channels = set()
@@ -103,22 +125,35 @@ class EventsHandler(object):
         config = self._config
         session = self._db_session_class()
         redis_connection = self._redis_connection
+        trace_channel = repo_update_trace.REPO_UPDATE_TRACE_ENABLED and channel == 'seaf_server.event'
+        if trace_channel:
+            logger.info('repo-update stage=listener-start channel=%s', channel)
         while 1:
+            started = time.monotonic() if trace_channel else None
             try:
                 msg = seafile_api.pop_event(channel)
             except Exception as e:
-                logger.error('Failed to get event: %s' % e)
+                logger.error('Failed to get event: channel=%s error=%s', channel, e)
                 time.sleep(3)
                 continue
+            if started is not None:
+                elapsed = time.monotonic() - started
+                if elapsed >= 1:
+                    logger.info('repo-update stage=slow-pop channel=%s elapsed_ms=%d has_message=%s',
+                                channel, elapsed * 1000, bool(msg))
             if msg:
                 try:
                     message_handler.handle_message(config, session, redis_connection, channel, msg)
-                except Exception as e:
-                    logger.error(e)
+                except Exception:
+                    logger.exception('Failed to dispatch event: channel=%s', channel)
                 finally:
-                    session.close()
-                    if redis_connection:
-                        redis_connection.close()
+                    try:
+                        session.close()
+                        if redis_connection:
+                            redis_connection.close()
+                    except Exception:
+                        logger.exception('Event listener exiting after cleanup failure: channel=%s', channel)
+                        raise
             else:
                 time.sleep(0.5)
 
@@ -126,5 +161,5 @@ class EventsHandler(object):
         channels = message_handler.get_channels()
         logger.info('Subscribe to channels: %s', channels)
         for channel in channels:
-            event_handler = Thread(target=self.handle_event, args=(channel, ))
+            event_handler = Thread(target=self.handle_event, args=(channel, ), name='events:' + channel)
             event_handler.start()
