@@ -15,16 +15,18 @@ from sqlalchemy import select, text, desc, func
 from sqlalchemy.exc import NoResultFound
 import pymysql
 
-from seaserv import get_org_id_by_repo_id, seafile_api, get_commit
+from seaserv import ccnet_api, get_org_id_by_repo_id, seafile_api, get_commit
 from seafobj import CommitDiffer, commit_mgr, fs_mgr
 from seafobj.commit_differ import DiffEntry
 from seafevents.events.db import save_file_audit_event, save_file_update_event, \
         save_perm_audit_event, save_user_activity, save_filehistory, update_user_activity_timestamp, \
-        save_repo_trash, restore_repo_trash
-from seafevents.app.config import TIME_ZONE
+        save_repo_trash, restore_repo_trash, USER_ACTIVITIES_GENERATE_LIMIT
+from seafevents.app.config import IS_PRO_VERSION, TIME_ZONE
 from seafevents.utils import get_opt_from_conf_or_env
+from seafevents.utils.seafile_db import SeafileDB
 from .change_file_path import ChangeFilePathHandler
-from .models import Activity, FileTrash, OrgLastActivityTime
+from .models import Activity, UserActivity, FileTrash, OrgLastActivityTime
+from .repo_update_trace import RepoUpdateTrace
 from seafevents.batch_delete_files_notice.utils import get_deleted_files_count, save_deleted_files_msg
 from seafevents.batch_delete_files_notice.db import get_deleted_files_total_count, save_deleted_files_count
 
@@ -38,40 +40,76 @@ def _check_ignored_path(path):
     return False
 
 
-def RepoUpdateEventHandler(config, session, msg):
+def _has_invisible_folder_permission(username, owner, hidden_users, hidden_groups):
+    """Filter activities and monitor notifications conservatively at library scope.
+
+    Any personal or group invisible rule suppresses all updates for the recipient.
+    Unlike the file list, this does not resolve competing permissions per path.
+    Only the recorded library owner bypasses this filter.
+    """
+    if username == owner:
+        return False
+    if username in hidden_users:
+        return True
+    if not hidden_groups:
+        return False
+
+    groups = ccnet_api.get_groups(username, return_ancestors=True)
+    return any(group.id in hidden_groups for group in (groups or ()))
+
+
+def RepoUpdateEventHandler(config, session, msg, trace=None):
     try:
         elements = json.loads(msg['content'])
-    except:
-        logging.warning("got bad message: %s", msg)
+    except (KeyError, TypeError, ValueError):
+        logging.warning('Invalid repo-update message content')
+        return
+    if not isinstance(elements, dict):
+        logging.warning('Invalid repo-update message content')
         return
 
     repo_id = elements.get('repo_id')
     commit_id = elements.get('commit_id')
+    if trace is None:
+        trace = RepoUpdateTrace('seaf_server.event', elements)
 
     if not repo_id or not commit_id:
-        logging.warning("repo_id: %s, or commit_id: %s invalid.", repo_id, commit_id)
+        trace.info('skipped', reason='missing-repo-or-commit-id')
+        logging.warning('Invalid repo-update identifiers: repo_id=%r commit_id=%r', repo_id, commit_id)
         return
 
+    trace.info('load-commit')
     commit = commit_mgr.load_commit(repo_id, 1, commit_id)
     if commit is None:
         commit = commit_mgr.load_commit(repo_id, 0, commit_id)
 
     # TODO: maybe handle merge commit.
+    if commit is None:
+        trace.info('skipped', reason='commit-not-found')
+    elif not commit.parent_id:
+        trace.info('skipped', reason='no-parent')
+    elif commit.second_parent_id:
+        trace.info('skipped', reason='merge-commit', parent_id=commit.parent_id)
     if commit is not None and commit.parent_id and not commit.second_parent_id:
 
+        trace.info('load-parent', parent_id=commit.parent_id)
         parent = commit_mgr.load_commit(repo_id, commit.version, commit.parent_id)
 
         if parent is not None:
             description = commit.description
-            if description.startswith('Deleted') and 'more' in description:
-                # Keep every deleted file, but do not expand deleted directories.
-                differ = CommitDiffer(repo_id, commit.version, parent.root_id, commit.root_id, False, True)
-            else:
-                differ = CommitDiffer(repo_id, commit.version, parent.root_id, commit.root_id, True, True)
+            batch_delete = description.startswith('Deleted') and 'more' in description
+            trace.info('diff-start', parent_id=commit.parent_id, batch_delete=batch_delete)
+            # Keep every deleted file, but do not expand deleted directories in a batch delete.
+            differ = CommitDiffer(repo_id, commit.version, parent.root_id, commit.root_id,
+                                  not batch_delete, True)
             added_files, deleted_files, added_dirs, deleted_dirs, modified_files, \
             renamed_files, moved_files, renamed_dirs, moved_dirs = differ.diff()
+            trace.info('diff-done', deleted_files=len(deleted_files), deleted_dirs=len(deleted_dirs),
+                       added_files=len(added_files), added_dirs=len(added_dirs), modified_files=len(modified_files),
+                       renamed=len(renamed_files) + len(renamed_dirs), moved=len(moved_files) + len(moved_dirs))
 
             if renamed_files or renamed_dirs or moved_files or moved_dirs:
+                trace.info('update-path-records')
                 changer = ChangeFilePathHandler(session)
                 for r_file in renamed_files:
                     changer.update_db_records(repo_id, r_file.path, r_file.new_path, 0)
@@ -82,6 +120,7 @@ def RepoUpdateEventHandler(config, session, msg):
                 for m_dir in moved_dirs:
                     changer.update_db_records(repo_id, m_dir.path, m_dir.new_path, 1)
 
+            trace.info('load-related-users')
             users = []
             org_id = get_org_id_by_repo_id(repo_id)
             if org_id > 0:
@@ -101,8 +140,10 @@ def RepoUpdateEventHandler(config, session, msg):
             if owner not in users:
                 users = users + [owner]
             if not users:
+                trace.info('skipped', reason='no-related-users')
                 return
 
+            trace.info('prepare-records')
             time = datetime.datetime.utcfromtimestamp(msg['ctime'])
             if added_files or deleted_files or added_dirs or deleted_dirs or \
                     modified_files or renamed_files or moved_files or renamed_dirs or moved_dirs:
@@ -111,33 +152,58 @@ def RepoUpdateEventHandler(config, session, msg):
                 if config.has_option('FILE HISTORY', 'enabled'):
                     fh_enabled = config.getboolean('FILE HISTORY', 'enabled')
                 if fh_enabled:
+                    trace.info('save-file-history')
                     records = generate_filehistory_records(added_files, deleted_files,
                                     added_dirs, deleted_dirs, modified_files, renamed_files,
                                     moved_files, renamed_dirs, moved_dirs, commit, repo_id,
                                     parent, time)
                     save_file_histories(config, session, records)
 
+                trace.info('build-activity-and-trash')
+                repo = seafile_api.get_repo(repo_id)
+                # The branch manager publishes repo-update events only for origin repositories.
+                monitor_records = generate_repo_monitor_records(repo_id, commit,
+                        added_files, deleted_files, added_dirs, deleted_dirs,
+                        renamed_files, renamed_dirs, moved_files, moved_dirs, modified_files, repo)
+                monitor_users = get_monitor_users(session, repo_id) if monitor_records else []
+                permission_owner = owner.lower() if owner else None
+                hidden_users, hidden_groups = set(), set()
+                if IS_PRO_VERSION:
+                    with SeafileDB() as seafile_db:
+                        hidden_users = seafile_db.get_users_with_invisible_folder_permissions(repo_id)
+                        hidden_groups = seafile_db.get_groups_with_invisible_folder_permissions(repo_id)
+
+                recipients = {user.lower() for user in users + monitor_users if user}
+                restricted_users = {user for user in recipients if _has_invisible_folder_permission(
+                    user, permission_owner, hidden_users, hidden_groups)}
+                activity_users = [user for user in users if user and user.lower() not in restricted_users]
                 records, trash_records = generate_activity_records(added_files, deleted_files,
                         added_dirs, deleted_dirs, modified_files, renamed_files,
                         moved_files, renamed_dirs, moved_dirs, commit, repo_id,
-                        parent, users, time)
+                        parent, related_users=activity_users, time=time, repo=repo)
 
+                if not trash_records:
+                    trace.info('trash-skipped', reason='wiki' if repo.repo_type == 'wiki' else 'no-trash-records')
+                trace.info('save-activities', activities=len(records), trash_records=len(trash_records))
                 save_user_activities(session, records)
-                save_repo_trashs(session, trash_records)
-                # save repo monitor recodes
-                records = generate_repo_monitor_records(repo_id, commit,
-                                                        added_files, deleted_files,
-                                                        added_dirs, deleted_dirs,
-                                                        renamed_files, renamed_dirs,
-                                                        moved_files, moved_dirs,
-                                                        modified_files)
-                save_message_to_user_notification(session, records)
-
+                if trash_records:
+                    inserts = sum(record['op_type'] == 'delete' for record in trash_records)
+                    trace.info('trash-write-start', records=len(trash_records), inserts=inserts,
+                               recoveries=len(trash_records) - inserts)
+                    save_repo_trashs(session, trash_records, trace=trace)
+                    trace.info('trash-write-done', trash_committed=trace.trash_committed)
+                if monitor_records:
+                    trace.info('save-monitor-notifications')
+                    eligible_users = get_eligible_monitor_users(session, repo_id, monitor_users, restricted_users)
+                    save_message_to_user_notification(session, monitor_records, eligible_users)
+            else:
+                trace.info('trash-skipped', reason='empty-diff')
 
             enable_collab_server = False
             if config.has_option('COLLAB_SERVER', 'enabled'):
                 enable_collab_server = config.getboolean('COLLAB_SERVER', 'enabled')
             if enable_collab_server:
+                trace.info('notify-collab-server')
                 send_message_to_collab_server(config, repo_id)
 
             # deleted files notices
@@ -165,6 +231,7 @@ def RepoUpdateEventHandler(config, session, msg):
                     recent_added_events['recent_added_events'].append(added_obj_set)
 
             if (deleted_files or deleted_dirs) and (once_threshold > 0 and total_threshold > 0):
+                trace.info('process-delete-notices')
                 deleted_obj_set = set()
                 for deleted_file in deleted_files:
                     deleted_obj_set.add(deleted_file.obj_id)
@@ -189,6 +256,8 @@ def RepoUpdateEventHandler(config, session, msg):
                     total_count = get_deleted_files_total_count(session, repo_id, deleted_time)
                     if total_count > total_threshold:
                         save_deleted_files_msg(session, owner, repo_id, timestamp)
+        else:
+            trace.info('skipped', reason='parent-not-found', parent_id=commit.parent_id)
 
 
 def send_message_to_collab_server(config, repo_id):
@@ -208,7 +277,7 @@ def generate_repo_monitor_records(repo_id, commit,
                                   added_dirs, deleted_dirs,
                                   renamed_files, renamed_dirs,
                                   moved_files, moved_dirs,
-                                  modified_files):
+                                  modified_files, repo):
 
     OP_CREATE = 'create'
     OP_RECOVER = 'recover'
@@ -238,7 +307,6 @@ def generate_repo_monitor_records(repo_id, commit,
     #            'second_parent_id': None,
     #            'version': 1}}
 
-    repo = seafile_api.get_repo(repo_id)
     if repo.repo_type == 'wiki':
         return []
     base_record = {
@@ -450,59 +518,48 @@ def generate_repo_monitor_records(repo_id, commit,
     return filtered_records
 
 
-def save_message_to_user_notification(session, records):
+def get_monitor_users(session, repo_id):
+    monitor_users = cache.get(f'{repo_id}_monitor_users')
+    if monitor_users:
+        return json.loads(monitor_users)
+    stmt = text('SELECT email FROM base_usermonitoredrepos WHERE repo_id = :repo_id')
+    return list(session.scalars(stmt, {'repo_id': repo_id}))
 
-    if not records:
-        return
 
-    repo_id_monitor_users = {}
-
-    for record in records:
-
-        repo_id = record.get('repo_id')
-        if not repo_id:
+def get_eligible_monitor_users(session, repo_id, monitor_users, restricted_users):
+    cache_monitor_users = []
+    eligible_monitor_users = []
+    for monitor_user in monitor_users:
+        if monitor_user.lower() in restricted_users:
+            # Keep the subscription so notifications resume when the restriction is removed.
+            cache_monitor_users.append(monitor_user)
             continue
 
-        monitor_users = cache.get('{}_monitor_users'.format(repo_id))
-        if not monitor_users:
-            sql = "SELECT email FROM base_usermonitoredrepos where repo_id='{}'".format(repo_id)
-            result = session.execute(text(sql))
-            monitor_users = result.fetchall()
-            monitor_users = [item[0] for item in monitor_users]
-        else:
-            monitor_users = json.loads(monitor_users)
+        permission = seafile_api.check_permission_by_path(repo_id, '/', monitor_user)
+        if permission not in ('r', 'rw'):
+            stmt = text('DELETE FROM base_usermonitoredrepos WHERE email = :email AND repo_id = :repo_id')
+            session.execute(stmt, {'email': monitor_user, 'repo_id': repo_id})
+            session.commit()
+            continue
 
-        cache_monitor_users = []
-        for monitor_user in monitor_users:
+        cache_monitor_users.append(monitor_user)
+        eligible_monitor_users.append(monitor_user)
 
-            permission = seafile_api.check_permission_by_path(repo_id, '/', monitor_user)
-            if permission not in ('r', 'rw'):
-                del_sql = "DELETE FROM base_usermonitoredrepos where email='{}' and repo_id='{}'".format(monitor_user, repo_id)
-                session.execute(text(del_sql))
-                session.commit()
-                continue
+    cache.set(f'{repo_id}_monitor_users', json.dumps(cache_monitor_users), 24 * 60 * 60)
+    return eligible_monitor_users
 
-            cache_monitor_users.append(monitor_user)
 
-        cache.set('{}_monitor_users'.format(repo_id),
-                  json.dumps(cache_monitor_users),
-                  24 * 60 * 60)
-
-        repo_id_monitor_users[repo_id] = cache_monitor_users
+def save_message_to_user_notification(session, records, monitor_users):
 
     # process repo update record
     records_should_save = []
     for record in records:
 
-        repo_id = record.get('repo_id')
-        if not repo_id or repo_id not in repo_id_monitor_users:
-            continue
-
         op_user = record.get('op_user')
-        if not op_user:
+        if not record.get('repo_id') or not op_user:
             continue
 
-        for monitor_user in repo_id_monitor_users[repo_id]:
+        for monitor_user in monitor_users:
 
             if op_user == monitor_user:
                 continue
@@ -574,8 +631,7 @@ def save_message_to_user_notification(session, records):
         session.commit()
 
 def save_user_activities(session, records):
-    if not records:
-        return
+    records = [record for record in records if record['related_users']]
     # If a file was edited many times by same user in 30 minutes, just update timestamp.
     if len(records) == 1 and records[0]['op_type'] == 'edit':
         record = records[0]
@@ -587,21 +643,28 @@ def save_user_activities(session, records):
                                       Activity.path == record['path']).limit(1)
         row = session.scalars(stmt).first()
         if row:
-            activity_id = row.id
-            update_user_activity_timestamp(session, activity_id, record)
-        else:
-            save_user_activity(session, record)
+            # Reusing an activity would also refresh its previous recipients' feeds.
+            previous_users = set(session.scalars(select(UserActivity.username).where(
+                UserActivity.activity_id == row.id)))
+            if previous_users == set(record['related_users'][:USER_ACTIVITIES_GENERATE_LIMIT]):
+                update_user_activity_timestamp(session, row.id, record)
+                return
+        save_user_activity(session, record)
     else:
         for record in records:
             save_user_activity(session, record)
 
 
-def save_repo_trashs(session, records):
+def save_repo_trashs(session, records, trace=None):
     for record in records:
         if record['op_type'] == 'delete':
             save_repo_trash(session, record)
-        if record['op_type'] == 'recover':
+        elif record['op_type'] == 'recover':
             restore_repo_trash(session, record)
+        else:
+            continue
+        if trace is not None:
+            trace.trash_committed += 1
 
 
 def get_delete_records(session, repo_id, show_day, start, limit):
@@ -627,7 +690,7 @@ def get_delete_records(session, repo_id, show_day, start, limit):
 
 def generate_activity_records(added_files, deleted_files, added_dirs,
         deleted_dirs, modified_files, renamed_files, moved_files, renamed_dirs,
-        moved_dirs, commit, repo_id, parent, related_users, time):
+        moved_dirs, commit, repo_id, parent, related_users, time, repo):
 
     OP_CREATE = 'create'
     OP_DELETE = 'delete'
@@ -639,7 +702,6 @@ def generate_activity_records(added_files, deleted_files, added_dirs,
     OBJ_FILE = 'file'
     OBJ_DIR = 'dir'
 
-    repo = seafile_api.get_repo(repo_id)
     if repo.repo_type == 'wiki':
         return [], []
 
