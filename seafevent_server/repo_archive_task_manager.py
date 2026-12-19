@@ -13,6 +13,10 @@ from seafevents.events.metrics import NODE_NAME, METRIC_CHANNEL_NAME
 logger = logging.getLogger('seafevents')
 
 
+class RepoArchiveTaskConflict(Exception):
+    pass
+
+
 class RepoArchiveTaskManager(object):
 
     def __init__(self):
@@ -22,6 +26,8 @@ class RepoArchiveTaskManager(object):
         self.tasks_map = {}
         self.task_results_map = {}
         self.tasks_queue = queue.Queue(10)
+        self._task_lock = threading.Lock()
+        self._active_repo_ids = set()
         self.current_task_info = {}
         self.threads = []
         self.conf = {
@@ -38,7 +44,8 @@ class RepoArchiveTaskManager(object):
         self._seafile_db_session_class = init_db_session_class('seafile')
 
     def is_valid_task_id(self, task_id):
-        return task_id in (self.tasks_map.keys() | self.task_results_map.keys())
+        with self._task_lock:
+            return task_id in self.tasks_map or task_id in self.task_results_map
 
     def publish_io_qsize_metric(self, qsize):
         publish_metric = {
@@ -57,15 +64,31 @@ class RepoArchiveTaskManager(object):
 
     def add_repo_archive_task(self, repo_id, orig_storage_id, dest_storage_id, op_type, username):
         task_id = str(uuid.uuid4())
-        task = (do_archive, (self._seahub_db_session_class, self._seafile_db_session_class, repo_id, orig_storage_id, dest_storage_id, op_type, task_id, username))
+        task_args = (self._seahub_db_session_class, self._seafile_db_session_class,
+                     repo_id, orig_storage_id, dest_storage_id, op_type, task_id, username)
 
-        self.tasks_queue.put(task_id)
-        self.tasks_map[task_id] = task
+        # Reserve the library before exposing the task to workers. Keep the
+        # reservation until the job finishes, including source cleanup.
+        with self._task_lock:
+            if repo_id in self._active_repo_ids:
+                raise RepoArchiveTaskConflict()
+            self._active_repo_ids.add(repo_id)
+            self.tasks_map[task_id] = (repo_id, task_args)
+
+        try:
+            self.tasks_queue.put(task_id)
+        except Exception:
+            with self._task_lock:
+                del self.tasks_map[task_id]
+                self._active_repo_ids.remove(repo_id)
+            raise
+
         self.publish_io_qsize_metric(self.tasks_queue.qsize())
         return task_id
 
     def query_status(self, task_id):
-        task_result = self.task_results_map.pop(task_id, None)
+        with self._task_lock:
+            task_result = self.task_results_map.pop(task_id, None)
         if task_result == 'success':
             return True, None
         if isinstance(task_result, str) and task_result.startswith('error_'):
@@ -78,9 +101,34 @@ class RepoArchiveTaskManager(object):
             info[t.name] = t.is_alive()
         return info
 
+    def _run_task(self, task_id):
+        with self._task_lock:
+            repo_id, task_args = self.tasks_map[task_id]
+
+        task_info = task_id + ' do_archive'
+        result = None
+        try:
+            self.current_task_info[task_id] = task_info
+            logging.info('Run task: %s' % task_info)
+            start_time = time.time()
+
+            do_archive(*task_args)
+            result = 'success'
+            self.publish_io_qsize_metric(self.tasks_queue.qsize())
+            logging.info('Run task success: %s cost %ds \n' % (task_info, int(time.time() - start_time)))
+        except Exception as e:
+            logger.exception('Failed to handle task %s, error: %s \n' % (task_info, e))
+            result = 'error_' + (str(e.args[0]) if e.args else str(e))
+        finally:
+            self.current_task_info.pop(task_id, None)
+            with self._task_lock:
+                if result is not None:
+                    self.task_results_map[task_id] = result
+                del self.tasks_map[task_id]
+                self._active_repo_ids.remove(repo_id)
+
     def handle_task(self):
         while True:
-            
             try:
                 task_id = self.tasks_queue.get(timeout=2)
             except queue.Empty:
@@ -88,33 +136,10 @@ class RepoArchiveTaskManager(object):
             except Exception as e:
                 logger.error(e)
                 continue
-            task = self.tasks_map.get(task_id)
-            if type(task) != tuple or len(task) < 1:
-                continue
-            if type(task[0]).__name__ != 'function':
-                continue
-            task_info = task_id + ' ' + str(task[0])
             try:
-                self.current_task_info[task_id] = task_info
-                logging.info('Run task: %s' % task_info)
-                start_time = time.time()
-
-                # run
-                task[0](*task[1])
-                self.task_results_map[task_id] = 'success'
-                self.publish_io_qsize_metric(self.tasks_queue.qsize())
-                finish_time = time.time()
-                logging.info('Run task success: %s cost %ds \n' % (task_info, int(finish_time - start_time)))
-                self.current_task_info.pop(task_id, None)
-            except Exception as e:
-                logger.exception('Failed to handle task %s, error: %s \n' % (task_info, e))
-                if len(e.args) > 0:
-                    self.task_results_map[task_id] = 'error_' + str(e.args[0])
-                else:
-                    self.task_results_map[task_id] = 'error_' + str(e)
-                self.current_task_info.pop(task_id, None)
+                self._run_task(task_id)
             finally:
-                self.tasks_map.pop(task_id, None)
+                self.tasks_queue.task_done()
 
     def run(self):
         thread_num = self.conf['workers']
