@@ -23,6 +23,7 @@ class Settings(object):
                               '.mkv']
         self.threads = 4
         self.enable_send_mail = False
+        self.auto_delete = False
 
         self.session_cls = None
         self.seaf_session_cls = None
@@ -102,6 +103,13 @@ class Settings(object):
                 self.threads = seafile_config.getint('virus_scan', 'threads')
             except ValueError:
                 pass
+
+        if seafile_config.has_option('virus_scan', 'auto_delete'):
+            try:
+                self.auto_delete = seafile_config.getboolean('virus_scan', 'auto_delete')
+            except ValueError as e:
+                self.auto_delete = False
+                logger.warning('Invalid [virus_scan] auto_delete option: %s.', e)
 
         return True
 

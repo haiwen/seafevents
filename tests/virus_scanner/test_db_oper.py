@@ -93,6 +93,31 @@ def test_persists_file_id_and_marks_actual_delete_time(db_oper):
         assert stored.deleted_at.microsecond == 0
 
 
+def test_adds_virus_records_with_and_without_delete_status(db_oper):
+    models, _, oper, session_cls = db_oper
+    deleted_at = datetime(2026, 8, 24, 1, 5, 0)
+
+    assert oper.add_virus_record([
+        ('repo-id', 'commit-id', '/active.txt', 'active-id', 'Active'),
+        ('repo-id', 'commit-id', '/deleted.txt', 'deleted-id', 'Deleted', True, deleted_at),
+    ]) == 0
+
+    with session_cls() as session:
+        active, deleted = session.scalars(
+            select(models.VirusFile).order_by(models.VirusFile.vid)).all()
+        assert active.has_deleted is False
+        assert active.has_ignored is False
+        assert active.deleted_at is None
+        assert deleted.has_deleted is True
+        assert deleted.has_ignored is False
+        assert deleted.deleted_at == deleted_at
+
+    assert oper.get_deleted_virus_files(
+        'repo-id', datetime(2026, 8, 24, 1), datetime(2026, 8, 24, 1, 10)) == [
+            ('/deleted.txt', 'deleted-id', 'Deleted'),
+        ]
+
+
 def test_returns_only_deleted_files_in_commit_time_window(db_oper):
     models, _, oper, session_cls = db_oper
     window_start = datetime(2026, 8, 24, 1, 0, 0)

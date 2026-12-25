@@ -75,18 +75,21 @@ class DBOper(object):
     def add_virus_record(self, records):
         session = self.edb_session()
         try:
-            session.add_all(
-                VirusFile(
+            for record in records:
+                if len(record) == 5:
+                    record = (*record, False, None)
+                (repo_id, commit_id, file_path, file_id, virus_signature,
+                 has_deleted, deleted_at) = record
+                session.add(VirusFile(
                     repo_id=repo_id,
                     commit_id=commit_id,
                     file_path=file_path,
                     file_id=file_id,
-                    has_deleted=False,
+                    has_deleted=has_deleted,
                     has_ignored=False,
                     virus_signature=virus_signature,
-                )
-                for repo_id, commit_id, file_path, file_id, virus_signature in records
-            )
+                    deleted_at=deleted_at,
+                ))
             session.commit()
             return 0
         except Exception as e:

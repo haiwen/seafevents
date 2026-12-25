@@ -1,5 +1,7 @@
 # -*- coding: utf-8 -*-
+import json
 import os
+import posixpath
 import tempfile
 import subprocess
 import shlex
@@ -138,7 +140,14 @@ class VirusScan(object):
             if nfailed == 0:
                 ret = 0
                 if len(vrecords) > 0:
-                    ret = self.db_oper.add_virus_record(vrecords)
+                    records = vrecords
+                    if getattr(self.settings, 'auto_delete', False):
+                        records = [
+                            (repo_id, commit_id, fpath, fid, signature,
+                             *self._auto_delete_virus_file(repo_id, fpath, fid))
+                            for repo_id, commit_id, fpath, fid, signature in vrecords
+                        ]
+                    ret = self.db_oper.add_virus_record(records)
                     if ret == 0 and self.settings.enable_send_mail:
                         self.send_email(vrecords)
                 if ret == 0:
@@ -149,6 +158,32 @@ class VirusScan(object):
 
         except Exception as e:
             logger.warning('Failed to scan virus for repo %.8s: %s.', scan_task.repo_id, e)
+
+    def _auto_delete_virus_file(self, repo_id, fpath, fid):
+        try:
+            current_file_id = seafile_api.get_file_id_by_path(repo_id, fpath)
+        except Exception as e:
+            logger.warning('Failed to check virus file %s in repo %.8s: %s.', fpath, repo_id, e)
+            return False, None
+
+        if current_file_id is None:
+            logger.info('Virus file %s in repo %.8s is already removed.', fpath, repo_id)
+        elif current_file_id != fid:
+            logger.info('Virus file %s in repo %.8s has been replaced.', fpath, repo_id)
+        else:
+            parent_dir = posixpath.dirname(fpath) or '/'
+            filename = posixpath.basename(fpath)
+            try:
+                ret = seafile_api.del_file(repo_id, parent_dir, json.dumps([filename]), 'seafevents')
+            except Exception as e:
+                logger.warning('Failed to auto-delete virus file %s in repo %.8s: %s.', fpath, repo_id, e)
+                return False, None
+            if ret is not None and ret != 0:
+                logger.warning('Failed to auto-delete virus file %s in repo %.8s: %s.', fpath, repo_id, ret)
+                return False, None
+            logger.info('Auto-deleted virus file %s in repo %.8s.', fpath, repo_id)
+
+        return True, datetime.now(timezone.utc).replace(tzinfo=None, microsecond=0)
 
     def scan_file_virus(self, repo_id, file_id, file_path):
         tfd, tpath = tempfile.mkstemp()
