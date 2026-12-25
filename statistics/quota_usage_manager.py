@@ -60,7 +60,7 @@ class QuotaUsageCounter(object):
             return None, None, None, None
         
         if '@seafile_group' in repo_owner:
-            # Ignore the repo infomations in department
+            # Ignore the repo information in department
             return None, None, None, None
         
         if org_id > 0:

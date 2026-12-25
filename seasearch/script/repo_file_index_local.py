@@ -39,7 +39,7 @@ class RepoFileIndexLocal(object):
     def clear_worker(self):
         for th in self.worker_list:
             th.join()
-        logger.info("All worker threads has stopped.")
+        logger.info("All worker threads have stopped.")
 
     def run(self):
         time_start = time.time()

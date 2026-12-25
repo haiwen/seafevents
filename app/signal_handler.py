@@ -30,7 +30,7 @@ def signal_term_handler(signal, frame):
 
 
 def set_signal():
-    # TODO: look like python will add signal to queue when cpu exec c extension code,
+    # TODO: looks like python will add signal to queue when cpu exec c extension code,
     # and will call signal callback method after cpu exec python code
     # ref: https://docs.python.org/2/library/signal.html
     signal.signal(signal.SIGTERM, signal_term_handler)

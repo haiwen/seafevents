@@ -57,7 +57,7 @@ class FaceCluster(object):
     def clear_worker(self):
         for th in self.worker_list:
             th.join()
-        logger.info("All face cluster worker threads has stopped.")
+        logger.info("All face cluster worker threads have stopped.")
 
     def start(self):
         if not self.mq:
@@ -91,13 +91,13 @@ class FaceCluster(object):
         except Exception as e:
             logger.error('%s Handle face cluster Task Error' % self.tname)
             logger.error(e, exc_info=True)
-            # prevent case that redis break at program running.
+            # prevent the case where redis breaks while the program is running.
             time.sleep(0.3)
 
     def face_cluster_task_handler(self, mq, repo_id, should_stop, op_type, username=None):
-        # Python cannot kill threads, so stop it generate more locked key.
+        # Python cannot kill threads, so stop it from generating more locked keys.
         if not should_stop.is_set():
-            # set key-value if does not exist which will expire 30 minutes later
+            # set key-value if it does not exist, which will expire 30 minutes later
             if mq.set(self._get_face_cluster_lock_key(repo_id), time.time(),
                       ex=self.LOCK_TIMEOUT, nx=True):
                 # get lock
@@ -112,7 +112,7 @@ class FaceCluster(object):
                 mq.delete(lock_key)
                 logger.info("%s Finish clustering face repo: %s, delete redis lock %s" % (self.tname, repo_id, lock_key))
             else:
-                # the repo is clustering by other thread, skip it
+                # the repo is being clustered by another thread, skip it
                 logger.info('repo: %s face cluster is running, skip this clustering', repo_id)
 
     def update_face_cluster(self, repo_id, username):
@@ -143,7 +143,7 @@ class FaceCluster(object):
         if not self.mq:
             return
         self.should_stop.set()
-        # if a thread just lock key, wait to add the lock to the list.
+        # if a thread just locked a key, wait to add the lock to the list.
         time.sleep(1)
         # del redis locked key
         for key in self.locked_keys:
@@ -157,7 +157,7 @@ class FaceCluster(object):
         self.clear()
 
     def set_signal(self):
-        # TODO: look like python will add signal to queue when cpu exec c extension code,
+        # TODO: looks like python will add signal to queue when cpu exec c extension code,
         # and will call signal callback method after cpu exec python code
         # ref: https://docs.python.org/2/library/signal.html
         signal.signal(signal.SIGTERM, self.signal_term_handler)
@@ -174,7 +174,7 @@ def start(config):
 
     while True:
         # if main thread has been quit or join for subthread.
-        # signal callback will never be  call.
+        # signal callback will never be called.
         time.sleep(2)
 
 
