@@ -447,3 +447,42 @@ def test_reconciles_removed_pending_file_without_scanning(
     else:
         differ.diff.assert_called_once_with()
         scanner.db_oper.update_vscan_record.assert_called_once_with(task.repo_id, task.head_commit_id)
+
+
+@pytest.mark.parametrize('ret_code, expected', [
+    (3, (0, None)),
+    (2, (1, 'Eicar-Signature')),
+    (0, (-1, None)),
+    (1, (-1, None)),
+    (99, (-1, None)),
+])
+def test_parse_scan_result_treats_unmatched_codes_as_failure(
+        virus_scan_module, ret_code, expected):
+    scanner = virus_scan_module.VirusScan.__new__(virus_scan_module.VirusScan)
+    scanner.settings = types.SimpleNamespace(
+        nonvir_codes=['3'],
+        vir_codes=['2'],
+    )
+
+    assert scanner.parse_scan_result(ret_code, '/tmp/file: Eicar-Signature FOUND\n') == expected
+
+
+@pytest.mark.parametrize('unmatched_code', [0, 1])
+def test_unmatched_exit_code_does_not_trigger_auto_delete_or_advance_progress(
+        scanner_with_infected_file, unmatched_code):
+    scanner, task, api, _ = scanner_with_infected_file
+    scanner.settings.nonvir_codes = ['3']
+    scanner.settings.vir_codes = ['2']
+    scanner.scan_file_virus.side_effect = (
+        lambda repo_id, file_id, file_path: scanner.parse_scan_result(
+            unmatched_code, '/tmp/file: Eicar-Signature FOUND\n')
+    )
+
+    scanner.scan_virus(task)
+
+    scanner.db_oper.save_virus_records.assert_not_called()
+    api.get_file_id_by_path.assert_not_called()
+    api.del_file.assert_not_called()
+    scanner.db_oper.mark_virus_file_deleted.assert_not_called()
+    scanner.send_email.assert_not_called()
+    scanner.db_oper.update_vscan_record.assert_not_called()

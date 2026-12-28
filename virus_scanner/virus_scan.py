@@ -271,7 +271,7 @@ class VirusScan(object):
             if rcode_str == code:
                 return 1, self.extract_virus_signature(output)
 
-        return ret_code, None
+        return -1, None
 
     def extract_virus_signature(self, output):
         if not output:
