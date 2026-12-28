@@ -1,4 +1,5 @@
 # coding: utf-8
+from collections import namedtuple
 from datetime import datetime, timezone
 
 from sqlalchemy import or_, and_, select, update
@@ -6,6 +7,12 @@ from sqlalchemy import or_, and_, select, update
 from .models import VirusScanRecord, VirusFile
 from .scan_settings import logger
 from seafevents.db import SeafBase
+
+
+SavedVirusRecord = namedtuple('SavedVirusRecord', (
+    'vid', 'repo_id', 'commit_id', 'file_path', 'file_id', 'virus_signature',
+    'created', 'has_deleted', 'has_ignored',
+))
 
 
 class DBOper(object):
@@ -73,28 +80,87 @@ class DBOper(object):
             session.close()
 
     def add_virus_record(self, records):
+        ret, _ = self.save_virus_records(records)
+        return ret
+
+    def save_virus_records(self, records):
         session = self.edb_session()
         try:
-            for record in records:
-                if len(record) == 5:
-                    record = (*record, False, None)
-                (repo_id, commit_id, file_path, file_id, virus_signature,
-                 has_deleted, deleted_at) = record
-                session.add(VirusFile(
-                    repo_id=repo_id,
-                    commit_id=commit_id,
-                    file_path=file_path,
-                    file_id=file_id,
-                    has_deleted=has_deleted,
-                    has_ignored=False,
-                    virus_signature=virus_signature,
-                    deleted_at=deleted_at,
+            saved_items = []
+            for repo_id, commit_id, file_path, file_id, virus_signature in records:
+                stmt = select(VirusFile).where(
+                    VirusFile.repo_id == repo_id,
+                    VirusFile.file_path == file_path,
+                    VirusFile.file_id == file_id,
+                    or_(VirusFile.commit_id == commit_id, VirusFile.has_deleted == 0),
+                ).order_by(VirusFile.vid.desc()).limit(1)
+                virus_file = session.scalars(stmt).first()
+                created = virus_file is None
+                if created:
+                    virus_file = VirusFile(
+                        repo_id=repo_id,
+                        commit_id=commit_id,
+                        file_path=file_path,
+                        file_id=file_id,
+                        has_deleted=False,
+                        has_ignored=False,
+                        virus_signature=virus_signature,
+                        deleted_at=None,
+                    )
+                    session.add(virus_file)
+                    session.flush()
+
+                saved_items.append(SavedVirusRecord(
+                    virus_file.vid, virus_file.repo_id, virus_file.commit_id,
+                    virus_file.file_path, virus_file.file_id, virus_file.virus_signature,
+                    created, bool(virus_file.has_deleted), bool(virus_file.has_ignored),
                 ))
             session.commit()
-            return 0
+            return 0, saved_items
         except Exception as e:
-            logger.warning('Failed to add virus records to db: %s.', e)
-            return -1
+            session.rollback()
+            logger.warning('Failed to save virus records to db: %s.', e)
+            return -1, []
+        finally:
+            session.close()
+
+    def mark_virus_file_deleted(self, vid, deleted_at=None):
+        session = self.edb_session()
+        try:
+            return delete_virus_file(session, vid, deleted_at=deleted_at)
+        finally:
+            session.close()
+
+    def get_unhandled_virus_files(self, repo_id):
+        session = self.edb_session()
+        try:
+            stmt = select(
+                VirusFile.vid, VirusFile.repo_id, VirusFile.file_path, VirusFile.file_id,
+            ).where(
+                VirusFile.repo_id == repo_id,
+                VirusFile.has_deleted == 0,
+                VirusFile.has_ignored == 0,
+                VirusFile.file_id.is_not(None),
+            ).order_by(VirusFile.vid.asc())
+            return list(session.execute(stmt).all())
+        except Exception as e:
+            logger.warning('Failed to get unhandled virus files from db: %s.', e)
+            return None
+        finally:
+            session.close()
+
+    def get_repos_with_unhandled_virus_files(self):
+        session = self.edb_session()
+        try:
+            stmt = select(VirusFile.repo_id).where(
+                VirusFile.has_deleted == 0,
+                VirusFile.has_ignored == 0,
+                VirusFile.file_id.is_not(None),
+            ).distinct()
+            return set(session.scalars(stmt).all())
+        except Exception as e:
+            logger.warning('Failed to get repos with unhandled virus files from db: %s.', e)
+            return set()
         finally:
             session.close()
 
@@ -149,12 +215,13 @@ def get_virus_files(session, repo_id, has_handled, start, limit):
         return None
 
 
-def delete_virus_file(session, vid):
+def delete_virus_file(session, vid, deleted_at=None):
     try:
+        if deleted_at is None:
+            deleted_at = datetime.now(timezone.utc).replace(tzinfo=None, microsecond=0)
         stmt = update(VirusFile).where(VirusFile.vid == vid).values(
             has_deleted=1,
-            deleted_at=datetime.now(timezone.utc).replace(
-                tzinfo=None, microsecond=0),
+            deleted_at=deleted_at,
         )
         session.execute(stmt)
         session.commit()

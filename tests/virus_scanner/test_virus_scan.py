@@ -83,6 +83,14 @@ def auto_delete_time(virus_scan_module, monkeypatch):
     return now.replace(tzinfo=None, microsecond=0)
 
 
+def saved_virus_record(record, vid=1, *, created=True, deleted=False, ignored=False):
+    repo_id, _, path, file_id, _ = record
+    return types.SimpleNamespace(
+        vid=vid, repo_id=repo_id, file_path=path, file_id=file_id,
+        created=created, has_deleted=deleted, has_ignored=ignored,
+    )
+
+
 @pytest.fixture
 def scanner_with_infected_file(virus_scan_module, monkeypatch):
     module = virus_scan_module
@@ -101,9 +109,13 @@ def scanner_with_infected_file(virus_scan_module, monkeypatch):
 
     scanner = module.VirusScan.__new__(module.VirusScan)
     scanner.settings = types.SimpleNamespace(
-        auto_delete=True, enable_send_mail=True, scan_cmd='clamdscan')
+        auto_delete=True, enable_send_mail=True, scan_cmd='clamdscan', threads=1)
     scanner.db_oper = Mock()
-    scanner.db_oper.add_virus_record.return_value = 0
+    scanner.db_oper.save_virus_records.side_effect = lambda records: (
+        0, [saved_virus_record(records[0])],
+    )
+    scanner.db_oper.mark_virus_file_deleted.return_value = 0
+    scanner.db_oper.get_unhandled_virus_files.return_value = []
     scanner.should_scan_file = Mock(return_value=True)
     scanner.scan_file_virus = Mock(return_value=(1, 'Eicar-Signature'))
     scanner.send_email = Mock()
@@ -159,13 +171,19 @@ def test_records_deleted_virus_reuploaded_unchanged_after_commit_diff(
         module, 'commit_mgr',
         types.SimpleNamespace(get_commit_root_id=get_commit_root_id))
 
-    db_oper = types.SimpleNamespace(
-        get_deleted_virus_files=Mock(return_value=[
-            ('/nested/eicar.com.txt', file_id, 'Eicar-Signature'),
-        ]),
-        add_virus_record=Mock(return_value=0),
-        update_vscan_record=Mock(),
-    )
+    record = (repo_id, head_commit_id, '/nested/eicar.com.txt',
+              file_id, 'Eicar-Signature')
+    db_oper = Mock()
+    db_oper.get_deleted_virus_files.return_value = [
+        ('/nested/eicar.com.txt', file_id, 'Eicar-Signature'),
+    ]
+    db_oper.save_virus_records.return_value = (0, [saved_virus_record(record)])
+    db_oper.mark_virus_file_deleted.return_value = 0
+    db_oper.get_unhandled_virus_files.return_value = []
+    operations = Mock()
+    operations.attach_mock(db_oper.save_virus_records, 'save')
+    operations.attach_mock(del_file, 'delete')
+    operations.attach_mock(db_oper.mark_virus_file_deleted, 'mark')
     scanner = module.VirusScan.__new__(module.VirusScan)
     scanner.db_oper = db_oper
     scanner.settings = types.SimpleNamespace(
@@ -196,16 +214,16 @@ def test_records_deleted_virus_reuploaded_unchanged_after_commit_diff(
     )
     get_file_id.assert_called_once_with(
         repo_id, head_commit_id, '/nested/eicar.com.txt')
-    record = (repo_id, head_commit_id, '/nested/eicar.com.txt',
-              file_id, 'Eicar-Signature')
     if auto_delete:
         get_current_file_id.assert_called_once_with(repo_id, '/nested/eicar.com.txt')
-        del_file.assert_called_once_with(repo_id, '/nested', '["eicar.com.txt"]', 'seafevents')
-        db_oper.add_virus_record.assert_called_once_with([(*record, True, auto_delete_time)])
+        assert operations.mock_calls == [
+            call.save([record]),
+            call.delete(repo_id, '/nested', '["eicar.com.txt"]', 'seafevents'),
+            call.mark(1, auto_delete_time),
+        ]
     else:
         get_current_file_id.assert_not_called()
-        del_file.assert_not_called()
-        db_oper.add_virus_record.assert_called_once_with([record])
+        assert operations.mock_calls == [call.save([record])]
     db_oper.update_vscan_record.assert_called_once_with(repo_id, head_commit_id)
 
 
@@ -219,7 +237,9 @@ def test_auto_delete_disabled_keeps_legacy_record(scanner_with_infected_file):
 
     api.get_file_id_by_path.assert_not_called()
     api.del_file.assert_not_called()
-    scanner.db_oper.add_virus_record.assert_called_once_with([record])
+    scanner.db_oper.save_virus_records.assert_called_once_with([record])
+    scanner.db_oper.get_unhandled_virus_files.assert_not_called()
+    scanner.db_oper.mark_virus_file_deleted.assert_not_called()
     scanner.send_email.assert_called_once_with([record])
     scanner.db_oper.update_vscan_record.assert_called_once_with(task.repo_id, task.head_commit_id)
 
@@ -235,29 +255,49 @@ def test_auto_deletes_current_infected_file(
     differ.diff.return_value = [(path, 'virus-id', 68)]
     api.del_file.return_value = delete_result
     record = (task.repo_id, task.head_commit_id, path, 'virus-id', 'Eicar-Signature')
+    operations = Mock()
+    operations.attach_mock(scanner.db_oper.save_virus_records, 'save')
+    operations.attach_mock(api.del_file, 'delete')
+    operations.attach_mock(scanner.db_oper.mark_virus_file_deleted, 'mark')
 
     scanner.scan_virus(task)
 
     api.get_file_id_by_path.assert_called_once_with(task.repo_id, path)
-    api.del_file.assert_called_once_with(
-        task.repo_id, parent_dir, '["eicar.com.txt"]', 'seafevents')
+    assert operations.mock_calls == [
+        call.save([record]),
+        call.delete(task.repo_id, parent_dir, '["eicar.com.txt"]', 'seafevents'),
+        call.mark(1, auto_delete_time),
+    ]
     virus_scan_module.datetime.now.assert_called_once_with(timezone.utc)
-    scanner.db_oper.add_virus_record.assert_called_once_with([(*record, True, auto_delete_time)])
     scanner.send_email.assert_called_once_with([record])
     scanner.db_oper.update_vscan_record.assert_called_once_with(task.repo_id, task.head_commit_id)
 
 
 @pytest.mark.parametrize('failure', ['lookup', 'delete_exception', 'delete_error'])
-def test_auto_delete_failure_does_not_block_next_file(
-        scanner_with_infected_file, auto_delete_time, failure, caplog):
+def test_auto_delete_failure_retries_on_next_scan_of_unchanged_repo(
+        scanner_with_infected_file, virus_scan_module, auto_delete_time,
+        monkeypatch, failure, caplog):
     scanner, task, api, differ = scanner_with_infected_file
     differ.diff.return_value.append(('/other.txt', 'other-virus-id', 68))
+    first_record = (task.repo_id, task.head_commit_id, '/eicar.com.txt',
+                    'virus-id', 'Eicar-Signature')
+    second_record = (task.repo_id, task.head_commit_id, '/other.txt',
+                     'other-virus-id', 'Eicar-Signature')
+    scanner.db_oper.save_virus_records.side_effect = [
+        (0, [saved_virus_record(first_record, 1)]),
+        (0, [saved_virus_record(second_record, 2)]),
+    ]
+    scanner.db_oper.get_unhandled_virus_files.return_value = [
+        (1, task.repo_id, '/eicar.com.txt', 'virus-id'),
+    ]
     if failure == 'lookup':
-        api.get_file_id_by_path.side_effect = [RuntimeError('lookup failed'), 'other-virus-id']
+        api.get_file_id_by_path.side_effect = [
+            RuntimeError('lookup failed'), 'other-virus-id', 'virus-id',
+        ]
     else:
-        api.get_file_id_by_path.side_effect = ['virus-id', 'other-virus-id']
+        api.get_file_id_by_path.side_effect = ['virus-id', 'other-virus-id', 'virus-id']
         first_result = RuntimeError('delete failed') if failure == 'delete_exception' else -1
-        api.del_file.side_effect = [first_result, 0]
+        api.del_file.side_effect = [first_result, 0, 0]
 
     scanner.scan_virus(task)
 
@@ -266,12 +306,38 @@ def test_auto_delete_failure_does_not_block_next_file(
         expected_calls.insert(0, call(task.repo_id, '/', '["eicar.com.txt"]', 'seafevents'))
     assert api.del_file.call_args_list == expected_calls
     assert '/eicar.com.txt' in caplog.text
-    scanner.db_oper.add_virus_record.assert_called_once_with([
-        (task.repo_id, task.head_commit_id, '/eicar.com.txt',
-         'virus-id', 'Eicar-Signature', False, None),
-        (task.repo_id, task.head_commit_id, '/other.txt',
-         'other-virus-id', 'Eicar-Signature', True, auto_delete_time),
-    ])
+    assert scanner.db_oper.save_virus_records.call_args_list == [
+        call([first_record]), call([second_record]),
+    ]
+    scanner.db_oper.mark_virus_file_deleted.assert_called_once_with(2, auto_delete_time)
+    scanner.db_oper.update_vscan_record.assert_called_once_with(task.repo_id, task.head_commit_id)
+
+    scanner.db_oper.get_repo_list.return_value = [
+        (task.repo_id, task.head_commit_id, task.head_commit_id),
+        ('other-repo', 'other-head', 'other-head'),
+    ]
+    scanner.db_oper.get_repos_with_unhandled_virus_files.return_value = {task.repo_id}
+    thread_pool = Mock()
+    thread_pool.put_task.side_effect = scanner.scan_virus
+    monkeypatch.setattr(virus_scan_module, 'ThreadPool', Mock(return_value=thread_pool))
+
+    scanner.start()
+
+    thread_pool.put_task.assert_called_once()
+    retry_task = thread_pool.put_task.call_args.args[0]
+    assert retry_task.repo_id == task.repo_id
+    assert retry_task.head_commit_id == retry_task.scan_commit_id == task.head_commit_id
+    differ.diff.assert_called_once_with()
+    assert scanner.db_oper.get_unhandled_virus_files.call_args_list == [
+        call(task.repo_id), call(task.repo_id),
+    ]
+    expected_calls.append(call(task.repo_id, '/', '["eicar.com.txt"]', 'seafevents'))
+    assert api.del_file.call_args_list == expected_calls
+    assert scanner.db_oper.mark_virus_file_deleted.call_args_list == [
+        call(2, auto_delete_time), call(1, auto_delete_time),
+    ]
+    assert scanner.db_oper.save_virus_records.call_count == 2
+    scanner.send_email.assert_called_once_with([first_record, second_record])
     scanner.db_oper.update_vscan_record.assert_called_once_with(task.repo_id, task.head_commit_id)
 
 
@@ -285,21 +351,99 @@ def test_auto_delete_marks_removed_or_replaced_file(
 
     api.get_file_id_by_path.assert_called_once_with(task.repo_id, '/eicar.com.txt')
     api.del_file.assert_not_called()
-    scanner.db_oper.add_virus_record.assert_called_once_with([
-        (task.repo_id, task.head_commit_id, '/eicar.com.txt',
-         'virus-id', 'Eicar-Signature', True, auto_delete_time),
-    ])
+    scanner.db_oper.mark_virus_file_deleted.assert_called_once_with(1, auto_delete_time)
 
 
-def test_auto_delete_requires_successful_scan(scanner_with_infected_file):
-    scanner, task, api, differ = scanner_with_infected_file
-    differ.diff.return_value.append(('/other.txt', 'other-id', 68))
-    scanner.scan_file_virus.side_effect = [(1, 'Eicar-Signature'), (-1, None)]
+@pytest.mark.parametrize('save_result', [(-1, []), (0, [])])
+def test_auto_delete_requires_persisted_record(scanner_with_infected_file, save_result):
+    scanner, task, api, _ = scanner_with_infected_file
+    scanner.db_oper.save_virus_records.side_effect = None
+    scanner.db_oper.save_virus_records.return_value = save_result
 
     scanner.scan_virus(task)
 
+    scanner.db_oper.save_virus_records.assert_called_once()
     api.get_file_id_by_path.assert_not_called()
     api.del_file.assert_not_called()
-    scanner.db_oper.add_virus_record.assert_not_called()
+    scanner.db_oper.mark_virus_file_deleted.assert_not_called()
     scanner.send_email.assert_not_called()
     scanner.db_oper.update_vscan_record.assert_not_called()
+
+
+def test_partial_scan_failure_handles_infected_file_and_reuses_record_on_rescan(
+        scanner_with_infected_file, auto_delete_time):
+    scanner, task, api, differ = scanner_with_infected_file
+    differ.diff.return_value.append(('/other.txt', 'other-id', 68))
+    scanner.scan_file_virus.side_effect = [
+        (1, 'Eicar-Signature'), (-1, None), (1, 'Eicar-Signature'), (0, None),
+    ]
+    record = (task.repo_id, task.head_commit_id, '/eicar.com.txt',
+              'virus-id', 'Eicar-Signature')
+    scanner.db_oper.save_virus_records.side_effect = [
+        (0, [saved_virus_record(record)]),
+        (0, [saved_virus_record(record, created=False, deleted=True)]),
+    ]
+
+    scanner.scan_virus(task)
+
+    scanner.db_oper.save_virus_records.assert_called_once_with([record])
+    api.del_file.assert_called_once_with(task.repo_id, '/', '["eicar.com.txt"]', 'seafevents')
+    scanner.db_oper.mark_virus_file_deleted.assert_called_once_with(1, auto_delete_time)
+    scanner.send_email.assert_called_once_with([record])
+    scanner.db_oper.update_vscan_record.assert_not_called()
+
+    scanner.scan_virus(task)
+
+    assert scanner.db_oper.save_virus_records.call_args_list == [call([record]), call([record])]
+    api.del_file.assert_called_once()
+    scanner.db_oper.mark_virus_file_deleted.assert_called_once()
+    scanner.send_email.assert_called_once_with([record])
+    scanner.db_oper.update_vscan_record.assert_called_once_with(task.repo_id, task.head_commit_id)
+
+
+def test_ignored_existing_record_is_not_auto_deleted(scanner_with_infected_file):
+    scanner, task, api, _ = scanner_with_infected_file
+    record = (task.repo_id, task.head_commit_id, '/eicar.com.txt',
+              'virus-id', 'Eicar-Signature')
+    scanner.db_oper.save_virus_records.side_effect = None
+    scanner.db_oper.save_virus_records.return_value = (
+        0, [saved_virus_record(record, created=False, ignored=True)],
+    )
+
+    scanner.scan_virus(task)
+
+    scanner.db_oper.save_virus_records.assert_called_once_with([record])
+    api.get_file_id_by_path.assert_not_called()
+    api.del_file.assert_not_called()
+    scanner.db_oper.mark_virus_file_deleted.assert_not_called()
+    scanner.send_email.assert_not_called()
+    scanner.db_oper.update_vscan_record.assert_called_once_with(task.repo_id, task.head_commit_id)
+
+
+@pytest.mark.parametrize('same_commit', [False, True])
+def test_reconciles_removed_pending_file_without_scanning(
+        scanner_with_infected_file, virus_scan_module, auto_delete_time, same_commit):
+    scanner, task, api, differ = scanner_with_infected_file
+    if same_commit:
+        task.scan_commit_id = task.head_commit_id
+    differ.diff.return_value = []
+    api.get_file_id_by_path.return_value = None
+    scanner.db_oper.get_unhandled_virus_files.return_value = [
+        (1, task.repo_id, '/eicar.com.txt', 'virus-id'),
+    ]
+
+    scanner.scan_virus(task)
+
+    scanner.db_oper.get_unhandled_virus_files.assert_called_once_with(task.repo_id)
+    api.get_file_id_by_path.assert_called_once_with(task.repo_id, '/eicar.com.txt')
+    api.del_file.assert_not_called()
+    scanner.db_oper.mark_virus_file_deleted.assert_called_once_with(1, auto_delete_time)
+    scanner.scan_file_virus.assert_not_called()
+    scanner.db_oper.save_virus_records.assert_not_called()
+    scanner.send_email.assert_not_called()
+    if same_commit:
+        virus_scan_module.CommitDiffer.assert_not_called()
+        scanner.db_oper.update_vscan_record.assert_not_called()
+    else:
+        differ.diff.assert_called_once_with()
+        scanner.db_oper.update_vscan_record.assert_called_once_with(task.repo_id, task.head_commit_id)

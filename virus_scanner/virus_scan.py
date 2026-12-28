@@ -36,13 +36,17 @@ class VirusScan(object):
             logger.debug("No repo, skip virus scan.")
             return
 
+        pending_repos = set()
+        if getattr(self.settings, 'auto_delete', False):
+            pending_repos = self.db_oper.get_repos_with_unhandled_virus_files() or set()
+
         thread_pool = ThreadPool(self.scan_virus, self.settings.threads)
         thread_pool.start()
 
         for row in repo_list:
             repo_id, head_commit_id, scan_commit_id = row
 
-            if head_commit_id == scan_commit_id:
+            if head_commit_id == scan_commit_id and repo_id not in pending_repos:
                 logger.debug('No change occur for repo %.8s, skip virus scan.', repo_id)
                 continue
 
@@ -52,6 +56,12 @@ class VirusScan(object):
 
     def scan_virus(self, scan_task):
         try:
+            auto_delete = getattr(self.settings, 'auto_delete', False)
+            if scan_task.head_commit_id == scan_task.scan_commit_id:
+                if auto_delete:
+                    self._process_pending_auto_deletes(scan_task.repo_id)
+                return
+
             sroot_id = None
             hroot_id = None
 
@@ -108,6 +118,8 @@ class VirusScan(object):
 
             if not scan_files and not known_virus_records:
                 logger.debug('No change occur for repo %.8s, skip virus scan.', scan_task.repo_id)
+                if auto_delete:
+                    self._process_pending_auto_deletes(scan_task.repo_id)
                 self.db_oper.update_vscan_record(scan_task.repo_id, scan_task.head_commit_id)
                 return
 
@@ -116,7 +128,13 @@ class VirusScan(object):
             vnum = len(known_virus_records)
             nvnum = 0
             nfailed = 0
-            vrecords = list(known_virus_records)
+            new_vrecords = []
+            attempted_vids = set()
+            persist_failed = False
+
+            for record in known_virus_records:
+                if not self._handle_detected_virus(record, new_vrecords, attempted_vids):
+                    persist_failed = True
 
             for scan_file in scan_files:
                 fpath, fid, fsize = scan_file
@@ -131,33 +149,55 @@ class VirusScan(object):
                 elif status_code == 1:
                     logger.info('File %s virus scan by %s: Found virus.', fpath, self.settings.scan_cmd)
                     vnum += 1
-                    vrecords.append((scan_task.repo_id, scan_task.head_commit_id,
-                                     fpath, fid, virus_signature))
+                    record = (scan_task.repo_id, scan_task.head_commit_id,
+                              fpath, fid, virus_signature)
+                    if not self._handle_detected_virus(record, new_vrecords, attempted_vids):
+                        persist_failed = True
                 else:
                     logger.debug('File %s virus scan by %s: Failed.', fpath, self.settings.scan_cmd)
                     nfailed += 1
 
-            if nfailed == 0:
-                ret = 0
-                if len(vrecords) > 0:
-                    records = vrecords
-                    if getattr(self.settings, 'auto_delete', False):
-                        records = [
-                            (repo_id, commit_id, fpath, fid, signature,
-                             *self._auto_delete_virus_file(repo_id, fpath, fid))
-                            for repo_id, commit_id, fpath, fid, signature in vrecords
-                        ]
-                    ret = self.db_oper.add_virus_record(records)
-                    if ret == 0 and self.settings.enable_send_mail:
-                        self.send_email(vrecords)
-                if ret == 0:
-                    self.db_oper.update_vscan_record(scan_task.repo_id, scan_task.head_commit_id)
+            if auto_delete:
+                self._process_pending_auto_deletes(scan_task.repo_id, exclude_vids=attempted_vids)
+            if new_vrecords and self.settings.enable_send_mail:
+                self.send_email(new_vrecords)
+            if nfailed == 0 and not persist_failed:
+                self.db_oper.update_vscan_record(scan_task.repo_id, scan_task.head_commit_id)
 
             logger.info('Virus scan for repo %.8s finished: %d virus, %d non virus, %d failed.',
                         scan_task.repo_id, vnum, nvnum, nfailed)
 
         except Exception as e:
             logger.warning('Failed to scan virus for repo %.8s: %s.', scan_task.repo_id, e)
+
+    def _handle_detected_virus(self, record, new_vrecords, attempted_vids):
+        ret, saved = self.db_oper.save_virus_records([record])
+        if ret != 0 or not saved:
+            return False
+
+        item = saved[0]
+        if item.created:
+            new_vrecords.append(record)
+        if getattr(self.settings, 'auto_delete', False) and not item.has_deleted and not item.has_ignored:
+            attempted_vids.add(item.vid)
+            self._auto_delete_and_mark(item.vid, item.repo_id, item.file_path, item.file_id)
+        return True
+
+    def _process_pending_auto_deletes(self, repo_id, exclude_vids=None):
+        pending = self.db_oper.get_unhandled_virus_files(repo_id)
+        if not pending:
+            return
+
+        exclude_vids = exclude_vids or set()
+        for vid, pending_repo_id, fpath, fid in pending:
+            if vid not in exclude_vids:
+                self._auto_delete_and_mark(vid, pending_repo_id, fpath, fid)
+
+    def _auto_delete_and_mark(self, vid, repo_id, fpath, fid):
+        should_mark_deleted, deleted_at = self._auto_delete_virus_file(repo_id, fpath, fid)
+        if should_mark_deleted and self.db_oper.mark_virus_file_deleted(vid, deleted_at) != 0:
+            logger.warning('Failed to mark virus file %s in repo %.8s as deleted (vid %s).',
+                           fpath, repo_id, vid)
 
     def _auto_delete_virus_file(self, repo_id, fpath, fid):
         try:
