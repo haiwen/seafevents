@@ -292,10 +292,12 @@ def test_auto_delete_failure_retries_on_next_scan_of_unchanged_repo(
     ]
     if failure == 'lookup':
         api.get_file_id_by_path.side_effect = [
-            RuntimeError('lookup failed'), 'other-virus-id', 'virus-id',
+            RuntimeError('lookup failed'), 'other-virus-id', 'virus-id', 'virus-id',
         ]
     else:
-        api.get_file_id_by_path.side_effect = ['virus-id', 'other-virus-id', 'virus-id']
+        api.get_file_id_by_path.side_effect = [
+            'virus-id', 'other-virus-id', 'virus-id', 'virus-id',
+        ]
         first_result = RuntimeError('delete failed') if failure == 'delete_exception' else -1
         api.del_file.side_effect = [first_result, 0, 0]
 
@@ -337,6 +339,11 @@ def test_auto_delete_failure_retries_on_next_scan_of_unchanged_repo(
         call(2, auto_delete_time), call(1, auto_delete_time),
     ]
     assert scanner.db_oper.save_virus_records.call_count == 2
+    assert scanner.scan_file_virus.call_args_list == [
+        call(task.repo_id, 'virus-id', '/eicar.com.txt'),
+        call(task.repo_id, 'other-virus-id', '/other.txt'),
+        call(task.repo_id, 'virus-id', '/eicar.com.txt'),
+    ]
     scanner.send_email.assert_called_once_with([first_record, second_record])
     scanner.db_oper.update_vscan_record.assert_called_once_with(task.repo_id, task.head_commit_id)
 
@@ -486,3 +493,56 @@ def test_unmatched_exit_code_does_not_trigger_auto_delete_or_advance_progress(
     scanner.db_oper.mark_virus_file_deleted.assert_not_called()
     scanner.send_email.assert_not_called()
     scanner.db_oper.update_vscan_record.assert_not_called()
+
+
+@pytest.mark.parametrize('legacy_scan_result', [(0, None), (-1, None)])
+def test_pending_legacy_false_positive_does_not_auto_delete_while_confirmed_retries(
+        scanner_with_infected_file, virus_scan_module, auto_delete_time,
+        legacy_scan_result):
+    scanner, task, api, _ = scanner_with_infected_file
+    task.scan_commit_id = task.head_commit_id
+    scanner.db_oper.get_unhandled_virus_files.return_value = [
+        (1, task.repo_id, '/legacy-false-positive.txt', 'legacy-fid'),
+        (2, task.repo_id, '/confirmed-virus.txt', 'virus-fid'),
+    ]
+    api.get_file_id_by_path.side_effect = ['legacy-fid', 'virus-fid', 'virus-fid']
+    scanner.scan_file_virus.side_effect = [
+        legacy_scan_result,
+        (1, 'Eicar-Signature'),
+    ]
+
+    scanner.scan_virus(task)
+
+    virus_scan_module.CommitDiffer.assert_not_called()
+    assert scanner.scan_file_virus.call_args_list == [
+        call(task.repo_id, 'legacy-fid', '/legacy-false-positive.txt'),
+        call(task.repo_id, 'virus-fid', '/confirmed-virus.txt'),
+    ]
+    api.del_file.assert_called_once_with(
+        task.repo_id, '/', '["confirmed-virus.txt"]', 'seafevents')
+    scanner.db_oper.mark_virus_file_deleted.assert_called_once_with(2, auto_delete_time)
+    scanner.db_oper.save_virus_records.assert_not_called()
+    scanner.send_email.assert_not_called()
+    scanner.db_oper.update_vscan_record.assert_not_called()
+
+
+@pytest.mark.parametrize('second_file_id', [None, 'newer-file-id'])
+def test_pending_auto_delete_skips_delete_if_changed_during_reverify(
+        scanner_with_infected_file, auto_delete_time, second_file_id):
+    scanner, task, api, _ = scanner_with_infected_file
+    task.scan_commit_id = task.head_commit_id
+    scanner.db_oper.get_unhandled_virus_files.return_value = [
+        (1, task.repo_id, '/eicar.com.txt', 'virus-id'),
+    ]
+    api.get_file_id_by_path.side_effect = ['virus-id', second_file_id]
+    scanner.scan_file_virus.return_value = (1, 'Eicar-Signature')
+
+    scanner.scan_virus(task)
+
+    assert api.get_file_id_by_path.call_args_list == [
+        call(task.repo_id, '/eicar.com.txt'),
+        call(task.repo_id, '/eicar.com.txt'),
+    ]
+    scanner.scan_file_virus.assert_called_once_with(task.repo_id, 'virus-id', '/eicar.com.txt')
+    api.del_file.assert_not_called()
+    scanner.db_oper.mark_virus_file_deleted.assert_called_once_with(1, auto_delete_time)

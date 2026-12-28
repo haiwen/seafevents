@@ -191,20 +191,41 @@ class VirusScan(object):
         exclude_vids = exclude_vids or set()
         for vid, pending_repo_id, fpath, fid in pending:
             if vid not in exclude_vids:
-                self._auto_delete_and_mark(vid, pending_repo_id, fpath, fid)
+                self._auto_delete_and_mark(
+                    vid, pending_repo_id, fpath, fid, confirm_virus=True)
 
-    def _auto_delete_and_mark(self, vid, repo_id, fpath, fid):
-        should_mark_deleted, deleted_at = self._auto_delete_virus_file(repo_id, fpath, fid)
+    def _auto_delete_and_mark(self, vid, repo_id, fpath, fid, confirm_virus=False):
+        should_mark_deleted, deleted_at = self._auto_delete_virus_file(
+            repo_id, fpath, fid, confirm_virus=confirm_virus)
         if should_mark_deleted and self.db_oper.mark_virus_file_deleted(vid, deleted_at) != 0:
             logger.warning('Failed to mark virus file %s in repo %.8s as deleted (vid %s).',
                            fpath, repo_id, vid)
 
-    def _auto_delete_virus_file(self, repo_id, fpath, fid):
+    def _auto_delete_virus_file(self, repo_id, fpath, fid, confirm_virus=False):
         try:
             current_file_id = seafile_api.get_file_id_by_path(repo_id, fpath)
         except Exception as e:
             logger.warning('Failed to check virus file %s in repo %.8s: %s.', fpath, repo_id, e)
             return False, None
+
+        if current_file_id == fid and confirm_virus:
+            status_code, _ = self.scan_file_virus(repo_id, fid, fpath)
+            if status_code != 1:
+                if status_code == 0:
+                    logger.info(
+                        'Pending virus file %s in repo %.8s is no longer detected as virus; '
+                        'skipping auto-delete.', fpath, repo_id)
+                else:
+                    logger.warning(
+                        'Failed to re-verify pending virus file %s in repo %.8s before auto-delete.',
+                        fpath, repo_id)
+                return False, None
+
+            try:
+                current_file_id = seafile_api.get_file_id_by_path(repo_id, fpath)
+            except Exception as e:
+                logger.warning('Failed to re-check virus file %s in repo %.8s: %s.', fpath, repo_id, e)
+                return False, None
 
         if current_file_id is None:
             logger.info('Virus file %s in repo %.8s is already removed.', fpath, repo_id)
