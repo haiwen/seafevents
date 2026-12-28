@@ -186,12 +186,14 @@ def test_records_deleted_virus_reuploaded_unchanged_after_commit_diff(
     operations.attach_mock(db_oper.mark_virus_file_deleted, 'mark')
     scanner = module.VirusScan.__new__(module.VirusScan)
     scanner.db_oper = db_oper
+    scanner.scan_file_virus = Mock(return_value=(1, 'Eicar-Signature'))
     scanner.settings = types.SimpleNamespace(
         enable_send_mail=False,
         scan_cmd='clamdscan',
     )
     if auto_delete is not None:
         scanner.settings.auto_delete = auto_delete
+    operations.attach_mock(scanner.scan_file_virus, 'scan')
 
     scanner.scan_virus(module.ScanTask(
         repo_id, head_commit_id, scan_commit_id))
@@ -215,15 +217,96 @@ def test_records_deleted_virus_reuploaded_unchanged_after_commit_diff(
     get_file_id.assert_called_once_with(
         repo_id, head_commit_id, '/nested/eicar.com.txt')
     if auto_delete:
-        get_current_file_id.assert_called_once_with(repo_id, '/nested/eicar.com.txt')
+        assert get_current_file_id.call_args_list == [
+            call(repo_id, '/nested/eicar.com.txt'),
+            call(repo_id, '/nested/eicar.com.txt'),
+        ]
         assert operations.mock_calls == [
             call.save([record]),
+            call.scan(repo_id, file_id, '/nested/eicar.com.txt'),
             call.delete(repo_id, '/nested', '["eicar.com.txt"]', 'seafevents'),
             call.mark(1, auto_delete_time),
         ]
     else:
         get_current_file_id.assert_not_called()
         assert operations.mock_calls == [call.save([record])]
+    db_oper.update_vscan_record.assert_called_once_with(repo_id, head_commit_id)
+
+
+@pytest.mark.parametrize('restored_scan_result', [(0, None), (-1, None)])
+def test_restored_deleted_record_requires_reverify_before_auto_delete(
+        virus_scan_module, monkeypatch, auto_delete_time, restored_scan_result):
+    module = virus_scan_module
+    repo_id = 'repo-id'
+    scan_commit_id = 'scan-commit-id'
+    head_commit_id = 'head-commit-id'
+    repo = types.SimpleNamespace(id=repo_id, version=2)
+    commits = {
+        scan_commit_id: types.SimpleNamespace(
+            root_id='scan-root-id', ctime=1787533200),
+        head_commit_id: types.SimpleNamespace(
+            root_id='head-root-id', ctime=1787533800),
+    }
+    file_ids_by_path = {
+        '/restored-clean.txt': 'clean-fid',
+        '/restored-virus.txt': 'virus-fid',
+    }
+    del_file = Mock(return_value=0)
+    monkeypatch.setattr(
+        module, 'seafile_api',
+        types.SimpleNamespace(
+            get_repo=Mock(return_value=repo),
+            get_commit=Mock(side_effect=lambda r, v, cid: commits[cid]),
+            get_file_id_by_commit_and_path=Mock(
+                side_effect=lambda r, cid, path: file_ids_by_path[path]),
+            get_file_id_by_path=Mock(
+                side_effect=lambda r, path: file_ids_by_path[path]),
+            del_file=del_file,
+        ),
+        raising=False,
+    )
+    differ = Mock()
+    differ.diff.return_value = []
+    monkeypatch.setattr(module, 'CommitDiffer', Mock(return_value=differ))
+    monkeypatch.setattr(
+        module, 'commit_mgr',
+        types.SimpleNamespace(get_commit_root_id=Mock(side_effect=['scan-root-id', 'head-root-id'])),
+    )
+
+    clean_record = (repo_id, head_commit_id, '/restored-clean.txt', 'clean-fid', 'Old-Sig')
+    virus_record = (repo_id, head_commit_id, '/restored-virus.txt', 'virus-fid', 'Eicar-Signature')
+    db_oper = Mock()
+    db_oper.get_deleted_virus_files.return_value = [
+        ('/restored-clean.txt', 'clean-fid', 'Old-Sig'),
+        ('/restored-virus.txt', 'virus-fid', 'Eicar-Signature'),
+    ]
+    db_oper.save_virus_records.side_effect = [
+        (0, [saved_virus_record(clean_record, 1)]),
+        (0, [saved_virus_record(virus_record, 2)]),
+    ]
+    db_oper.mark_virus_file_deleted.return_value = 0
+    db_oper.get_unhandled_virus_files.return_value = []
+
+    scanner = module.VirusScan.__new__(module.VirusScan)
+    scanner.db_oper = db_oper
+    scanner.settings = types.SimpleNamespace(
+        auto_delete=True,
+        enable_send_mail=False,
+        scan_cmd='clamdscan',
+    )
+    scanner.scan_file_virus = Mock(side_effect=[
+        restored_scan_result,
+        (1, 'Eicar-Signature'),
+    ])
+
+    scanner.scan_virus(module.ScanTask(repo_id, head_commit_id, scan_commit_id))
+
+    assert scanner.scan_file_virus.call_args_list == [
+        call(repo_id, 'clean-fid', '/restored-clean.txt'),
+        call(repo_id, 'virus-fid', '/restored-virus.txt'),
+    ]
+    del_file.assert_called_once_with(repo_id, '/', '["restored-virus.txt"]', 'seafevents')
+    db_oper.mark_virus_file_deleted.assert_called_once_with(2, auto_delete_time)
     db_oper.update_vscan_record.assert_called_once_with(repo_id, head_commit_id)
 
 

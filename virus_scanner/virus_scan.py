@@ -133,7 +133,8 @@ class VirusScan(object):
             persist_failed = False
 
             for record in known_virus_records:
-                if not self._handle_detected_virus(record, new_vrecords, attempted_vids):
+                if not self._handle_detected_virus(
+                        record, new_vrecords, attempted_vids, confirm_virus=True):
                     persist_failed = True
 
             for scan_file in scan_files:
@@ -170,7 +171,7 @@ class VirusScan(object):
         except Exception as e:
             logger.warning('Failed to scan virus for repo %.8s: %s.', scan_task.repo_id, e)
 
-    def _handle_detected_virus(self, record, new_vrecords, attempted_vids):
+    def _handle_detected_virus(self, record, new_vrecords, attempted_vids, confirm_virus=False):
         ret, saved = self.db_oper.save_virus_records([record])
         if ret != 0 or not saved:
             return False
@@ -180,7 +181,9 @@ class VirusScan(object):
             new_vrecords.append(record)
         if getattr(self.settings, 'auto_delete', False) and not item.has_deleted and not item.has_ignored:
             attempted_vids.add(item.vid)
-            self._auto_delete_and_mark(item.vid, item.repo_id, item.file_path, item.file_id)
+            self._auto_delete_and_mark(
+                item.vid, item.repo_id, item.file_path, item.file_id,
+                confirm_virus=confirm_virus)
         return True
 
     def _process_pending_auto_deletes(self, repo_id, exclude_vids=None):
